@@ -636,6 +636,27 @@ describe('lookupTaxonomyTool resolve ranking and matching (#10, #20, #21, #22)',
   });
 });
 
+describe('lookupTaxonomyTool display-name ranking (#57)', () => {
+  it.each([
+    [0, '133N00000X'],
+    [1, '2086P0122X'],
+    [5, '2080P1004X'],
+    [6, '111NN1001X'],
+  ] as const)(
+    'promotes Nutritionist from sixth place before paging at skip=%i',
+    async (skip, code) => {
+      const { structured, text } = await run({
+        mode: 'resolve',
+        query: 'Nutritionist',
+        limit: 1,
+        skip,
+      });
+      expect(structured.matches?.map((m) => m.code)).toEqual([code]);
+      expect(text).toContain(`**Code:** ${code}`);
+    },
+  );
+});
+
 describe('lookupTaxonomyTool resolve: therapist and pediatric ranking (#24, #25)', () => {
   it('resolve: "therapist" returns therapist professions only, on both surfaces', async () => {
     const { structured, text } = await run({ mode: 'resolve', query: 'therapist', limit: 50 });

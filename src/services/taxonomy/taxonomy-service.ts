@@ -149,8 +149,9 @@ function stopWordOf(word: string): string | undefined {
   return STOP_WORDS.has(singular) ? singular : undefined;
 }
 
-/** A query split into required stemmed tokens and the stemmed stop words stripped from it. */
+/** Keep the ordered phrase for display-name ranking before removing stop words or stemming. */
 interface QueryTokens {
+  phrase: string;
   stopWords: string[];
   tokens: string[];
 }
@@ -207,8 +208,9 @@ export function stopWordOnlyQuery(query: string): 'physician' | 'other' | undefi
 function tokenizeQuery(s: string): QueryTokens {
   const raw = queryWords(s);
   const kept = raw.filter((t) => !stopWordOf(t));
-  if (kept.length === 0) return { tokens: [], stopWords: [] };
+  if (kept.length === 0) return { phrase: '', tokens: [], stopWords: [] };
   return {
+    phrase: raw.join(' '),
     tokens: kept.map(stemToken).filter(Boolean),
     stopWords: raw.flatMap((t) => stopWordOf(t) ?? []).map(stemToken),
   };
@@ -495,6 +497,8 @@ interface ResolveHit {
 
 /** Per-entry match text, built once at index time. */
 interface SearchText {
+  /** Display words in order, including credentials and generic role words. */
+  display: string;
   /** Classification + specialization + display name, stemmed, plus compound parts. */
   hay: string;
   /** Length of the stemmed words alone — the shorter-label ranking tiebreak. */
@@ -716,6 +720,7 @@ export class TaxonomyService {
       // query "cardiolog" hits indexed "cardiology" → both stem to "cardiolog").
       const words = tokenize([e.classification, e.specialization ?? '', e.displayName].join(' '));
       this.searchText.set(e.code, {
+        display: queryWords(e.displayName).join(' '),
         hay: searchableText(words),
         haystackLength: words.join(' ').length,
         self: searchableText(tokenize(e.specialization ?? e.classification)),
@@ -770,8 +775,9 @@ export class TaxonomyService {
    * (canonical general specialty) → non-pediatric (a Pediatrics-classified entry counts as
    * pediatric unless the query names pediatrics) → shorter haystack → code. The net effect:
    * a bare "cardiologist" resolves to "Cardiovascular Disease Physician", not a cardiology
-   * pharmacist, technician, hospital, or a narrow cardiology sub-specialty. Ranking never
-   * changes the match set.
+   * pharmacist, technician, hospital, or a narrow cardiology sub-specialty. A complete
+   * display name moves to the front unless the leader already sends those same words
+   * to the registry. Ranking never changes the match set.
    *
    * `skip` pages the fully-ranked, deterministic result set (`slice(skip, skip + limit)`);
    * ties break down to `code`, so paging never skips or duplicates an entry across calls.
@@ -789,7 +795,7 @@ export class TaxonomyService {
    * matched only inactive codes can name them and their replacements.
    */
   resolveWithInactive(query: string, limit: number, skip = 0): ResolveResult {
-    const { tokens, stopWords } = tokenizeQuery(query);
+    const { phrase, tokens, stopWords } = tokenizeQuery(query);
     if (tokens.length === 0) return { matches: [], inactiveMatches: [] };
     const terms = toTerms(tokens);
     const preferredCode =
@@ -860,6 +866,15 @@ export class TaxonomyService {
         a.haystackLength - b.haystackLength ||
         a.entry.code.localeCompare(b.entry.code),
     );
+    // "Critical Access Hospital" already searches clinics. Its display-name match would
+    // instead send "Critical Access" and switch the search to hospitals.
+    const first = hits[0];
+    const exact = hits.findIndex(
+      ({ entry }) => this.searchText.get(entry.code)?.display === phrase,
+    );
+    if (first && exact > 0 && queryWords(taxonomyDescriptionOf(first.entry)).join(' ') !== phrase) {
+      hits.unshift(...hits.splice(exact, 1));
+    }
     return {
       matches: hits.slice(skip, skip + limit).map((h) => h.entry),
       inactiveMatches: inactiveMatches.sort((a, b) => a.code.localeCompare(b.code)),

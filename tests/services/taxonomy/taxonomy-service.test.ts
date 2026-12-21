@@ -1100,6 +1100,46 @@ describe('TaxonomyService', () => {
     });
   });
 
+  describe('resolve — ordered display names (#57)', () => {
+    it.each([
+      ['Pharmacist, Nuclear', '3336N0007X'],
+      ['paramedics', '146E00000X'],
+      ['Surgical Assistant', '246ZC0007X'],
+      ['Gynecology', '207V00000X'],
+    ])('keeps the existing leader for "%s"', (query, code) => {
+      expect(svc.resolve(query, 1)[0]?.code).toBe(code);
+    });
+
+    it('keeps a stop-word-only display name out of resolve', () => {
+      expect(svc.resolve('Specialist', 1)).toEqual([]);
+    });
+
+    it('resolves every active display name in original and lowercase spelling', () => {
+      // These names also identify the exact registry term of another profession.
+      const registryLeaders = new Map([
+        ['Legal Medicine', '209800000X'],
+        ['Critical Access Hospital', '261QC0050X'],
+        ['Ph.D. Medical Genetics', '207SG0205X'],
+      ]);
+      for (const { status, displayName, code } of TAXONOMY_ENTRIES) {
+        if (status !== 'active') continue;
+        const expected =
+          displayName === 'Specialist' ? undefined : (registryLeaders.get(displayName) ?? code);
+        for (const query of [displayName, displayName.toLowerCase()]) {
+          expect(svc.resolve(query, 1)[0]?.code, query).toBe(expected);
+        }
+      }
+    });
+
+    it('normalizes punctuation, accents and spacing without disturbing the other matches', () => {
+      expect(svc.resolve('  CLÍNICAL--psychologist ', 10).map((e) => e.code)).toEqual([
+        '103TC0700X',
+        '103G00000X',
+        '103TC2200X',
+      ]);
+    });
+  });
+
   describe('resolve — credential abbreviations (#27)', () => {
     // https://github.com/cyanheads/npi-providers-mcp-server/issues/27
     const TABLE: readonly (readonly [string, string])[] = [
@@ -1155,7 +1195,7 @@ describe('TaxonomyService', () => {
       ['physician assistant', '363A00000X'],
       ['emergency medicine', '207P00000X'],
       ['licensed practical nurse', '164W00000X'],
-      ['paramedic', '146E00000X'],
+      ['paramedic', '146L00000X'],
       ['pain', '208VP0000X'],
     ])('"%s" keeps %s first (characterization)', (query, code) => {
       expect(svc.resolve(query, 1)[0]?.code).toBe(code);
