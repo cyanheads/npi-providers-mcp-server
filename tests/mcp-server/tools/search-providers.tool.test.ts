@@ -5,7 +5,7 @@
  * @module tests/mcp-server/tools/search-providers.tool.test
  */
 
-import type { z } from '@cyanheads/mcp-ts-core';
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -628,7 +628,7 @@ describe('searchProvidersTool', () => {
   });
 
   it('rejects a malformed state at schema validation (#5)', () => {
-    for (const bad of ['washington', 'wa']) {
+    for (const bad of ['washington', 'W1', 'Washington', ' WA', 'WA ', ' W', 'ß']) {
       expect(() =>
         searchProvidersTool.input.parse({ last_name: 'Abate', state: bad, limit: 1 }),
       ).toThrow();
@@ -1146,6 +1146,222 @@ async function contract(input: z.input<typeof searchProvidersTool.input>) {
   return { structured: result.structuredContent as unknown as SearchSurface, text };
 }
 
+describe('search row details (#61)', () => {
+  const location = {
+    address_purpose: 'LOCATION',
+    city: 'Seattle',
+    state: 'WA',
+    postal_code: '98101',
+  };
+  const provider = {
+    ...ROW,
+    addresses: [
+      { ...location, address_purpose: 'MAILING', address_1: 'PRIVATE' },
+      { ...location, address_1: '1 MAIN' },
+    ],
+    taxonomies: [
+      { code: '207RC0000X', primary: false, state: 'WA', license: 'XYZ', taxonomy_group: 'Clinic' },
+      { code: '207RC0000X', desc: 'Cardiology', primary: true },
+    ],
+  };
+  const query = { last_name: 'Abate' };
+  it('excludes explicit secondary mailing rows and keeps only locality for unlabeled practices', async () => {
+    pageStub([
+      {
+        ...provider,
+        practiceLocations: [
+          {
+            address_purpose: ' mailing ',
+            city: 'Tacoma',
+            address_1: 'PRIVATE',
+            postal_code: '98401',
+          },
+          { city: 'Tacoma', address_1: 'UNLABELED', postal_code: '98402' },
+        ],
+      },
+    ]);
+    for (const expanded of [false, true]) {
+      const { structured, text } = await contract({
+        city: 'Tacoma',
+        ...(expanded ? { include: ['address'] } : {}),
+      });
+      expect(structured.providers[0]?.matchedLocation).toEqual({
+        city: 'Tacoma',
+        postalCode: '98402',
+      });
+      expect(structured.providers[0]).not.toHaveProperty('practiceAddress');
+      expect(text).toContain('Tacoma 98402');
+      expect(text).not.toMatch(/98401|PRIVATE|UNLABELED|MAIN/);
+    }
+  });
+
+  it('adds only the selected fields on both surfaces', async () => {
+    pageStub([provider]);
+    const compact = await contract(query);
+    expect(await contract({ ...query, include: [] })).toEqual(compact);
+    const row = compact.structured.providers[0];
+    expect(row).not.toHaveProperty('taxonomies');
+    expect(row).not.toHaveProperty('practiceAddress');
+    expect(compact.text).not.toMatch(/1 MAIN|XYZ|PRIVATE/);
+    const address = await contract({ ...query, include: ['address'] });
+    expect(address.structured.providers).toEqual([
+      {
+        ...row,
+        practiceAddress: { line1: '1 MAIN', city: 'Seattle', state: 'WA', postalCode: '98101' },
+      },
+    ]);
+    expect(address.text).toContain('1 MAIN, Seattle, WA 98101');
+    expect(address.text).not.toMatch(/XYZ|PRIVATE/);
+    const taxes = await contract({ ...query, include: ['taxonomies'] });
+    expect(taxes.structured.providers).toEqual([
+      {
+        ...row,
+        taxonomies: [
+          {
+            code: '207RC0000X',
+            description: 'Internal Medicine, Cardiovascular Disease',
+            descriptionSource: 'nucc',
+            primary: false,
+            state: 'WA',
+            license: 'XYZ',
+            taxonomyGroup: 'Clinic',
+          },
+          { code: '207RC0000X', description: 'Cardiology', primary: true },
+        ],
+      },
+    ]);
+    expect(taxes.text).toContain('description from NUCC, license XYZ, state WA, group Clinic');
+    expect(taxes.text).toContain('Cardiology (207RC0000X) — primary');
+    expect(taxes.text).not.toMatch(/1 MAIN|PRIVATE/);
+  });
+
+  it('selects the first matching practice as a unit, retaining the compact summary and taxonomy match', async () => {
+    const spy = pageStub([
+      {
+        ...provider,
+        practiceLocations: [
+          { ...location, address_1: 'WRONG ZIP' },
+          {
+            ...location,
+            postal_code: '98109',
+            address_1: ' 2 OTHER ',
+            address_2: 'Suite B',
+            telephone_number: 'PRIVATE',
+          },
+          { ...location, postal_code: '98109', address_1: 'LATER' },
+        ],
+        taxonomies: [
+          { code: '207L00000X', primary: true },
+          { code: '207RC0000X', primary: false },
+        ],
+      },
+    ]);
+    const { structured, text } = await contract({
+      city: 'Seattle',
+      postal_code: '98109',
+      taxonomy_description: '207RC0000X',
+      include: ['taxonomies', 'address'],
+    });
+    expect(structured.providers).toMatchObject([
+      {
+        city: 'Seattle',
+        postalCode: '98101',
+        primaryTaxonomy: { code: '207L00000X' },
+        matchedTaxonomy: { code: '207RC0000X' },
+        taxonomies: [{ code: '207L00000X' }, { code: '207RC0000X' }],
+      },
+    ]);
+    const match = { city: 'Seattle', state: 'WA', postalCode: '98109' };
+    expect(structured.providers[0]?.matchedLocation).toEqual(match);
+    expect(structured.providers[0]?.practiceAddress).toEqual({
+      ...match,
+      line1: '2 OTHER',
+      line2: 'Suite B',
+    });
+    expect(text).toContain('2 OTHER, Suite B, Seattle, WA 98109');
+    expect(text).toContain('**Matched specialty:**');
+    expect(JSON.stringify({ structured, text })).not.toMatch(/1 MAIN|WRONG ZIP|LATER|PRIVATE/);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves missing streets and lists absent, showing an explicit empty list only once', async () => {
+    pageStub([
+      {
+        ...provider,
+        practiceLocations: [{ address_purpose: 'LOCATION', city: 'Tacoma', address_2: ' ' }],
+        taxonomies: [],
+      },
+      {
+        ...provider,
+        practiceLocations: [{ address_purpose: 'LOCATION', city: 'Tacoma', address_2: 'Suite C' }],
+        taxonomies: undefined,
+      },
+    ]);
+    const { structured, text } = await contract({
+      city: 'Tacoma',
+      include: ['address', 'taxonomies'],
+    });
+    expect(structured.providers[0]?.practiceAddress).toEqual({ city: 'Tacoma' });
+    expect(structured.providers[1]?.practiceAddress).toEqual({ city: 'Tacoma', line2: 'Suite C' });
+    expect(structured.providers[0]?.taxonomies).toEqual([]);
+    expect(structured.providers[1]).not.toHaveProperty('taxonomies');
+    expect(text.match(/None listed/g)).toHaveLength(1);
+    expect(text).toContain('Suite C, Tacoma');
+    expect(text.match(/^\*\*Practice address:.*$/gm)).toEqual([
+      '**Practice address:** Tacoma',
+      '**Practice address:** Suite C, Tacoma',
+    ]);
+    expect(text).toContain('**Location:** Seattle, WA 98101');
+    expect(text).not.toMatch(/MAIN|PRIVATE|undefined/);
+  });
+
+  it('groups a full page by street within a ZIP with one registry call', async () => {
+    const spy = pageStub(
+      Array.from({ length: 200 }, (_, i) => ({
+        ...provider,
+        number: 1000000000 + i,
+        addresses: [{ ...location, address_1: i % 2 ? '2 MAIN' : '1 MAIN' }],
+      })),
+    );
+    const { structured, text } = await contract({
+      city: 'Seattle',
+      limit: 200,
+      include: ['address', 'taxonomies'],
+    });
+    expect(structured.nextPage).toEqual({ skip: 200, limit: 200 });
+    expect(structured.providers[199]?.npi).toBe('1000000199');
+    const rows = searchProvidersTool.output.parse({ providers: structured.providers }).providers;
+    const groups = Map.groupBy(rows, (row) => row.practiceAddress?.line1);
+    expect(groups.get('1 MAIN')).toHaveLength(100);
+    expect(groups.get('2 MAIN')).toHaveLength(100);
+    expect(text.match(/license XYZ/g)).toHaveLength(200);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects unknown selections before sending the search', async () => {
+    const spy = pageStub([]);
+    const input: Record<string, unknown> = { ...query, include: ['mailing'] };
+    const result = await runToolContract(searchProvidersTool, input);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    expect(JSON.stringify(result.content)).toContain('include');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 1000])('keeps empty pages empty at skip %i', async (skip) => {
+    pageStub([]);
+    const { structured, text } = await contract({
+      ...query,
+      skip,
+      include: ['taxonomies', 'address'],
+    });
+    expect(structured.providers).toEqual([]);
+    expect(text).toContain('No providers matched.');
+    expect(text).not.toMatch(/Practice address:|Taxonomies:/);
+  });
+});
+
 /** The query string of the first registry request. */
 function sentQuery(fetchSpy: ReturnType<typeof vi.fn>): Record<string, string> {
   return Object.fromEntries(new URL(String(fetchSpy.mock.calls[0]?.[0])).searchParams);
@@ -1198,6 +1414,138 @@ function pageAt(count: number, postal = '981011234') {
     practiceRow(1100000000 + index, { city: 'SEATTLE', state: 'WA', postal_code: postal }),
   );
 }
+
+describe('effective search filters', () => {
+  it('advertises both cases of the two-letter ASCII state code', () => {
+    const schema = z.toJSONSchema(searchProvidersTool.input, { io: 'input' });
+    expect(schema.properties?.state).toMatchObject({
+      anyOf: [{ const: '' }, { pattern: '^[A-Za-z]{2}$' }],
+    });
+  });
+
+  it.each(['WA', 'Wa', 'wa'])('sends %s in uppercase and keeps only WA rows', async (state) => {
+    const spy = pageStub([ROW, OUT_OF_LOCATION_ROW]);
+    const { structured, text } = await contract({ state, last_name: 'Ab*' });
+    expect(sentQuery(spy).state).toBe('WA');
+    expect(structured.providers.map((row) => row.npi)).toEqual(['1720034424']);
+    expect(text).toContain('1720034424');
+    expect(text).not.toContain('1245792779');
+  });
+
+  it('rejects lowercase state alone before requesting a page', async () => {
+    const spy = pageStub([]);
+    const { error, text } = await failure({ state: 'wa' });
+    expect(error.data.reason).toBe('no_search_criteria');
+    expect(error.data.recovery?.hint).toContain('Provide at least one');
+    expect(text).toContain('Provide at least one');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it.each(['provider', 'authorized_official'] as const)(
+    'folds the %s shortcut and preserves alias settings and empty-page guidance',
+    async (name_role) => {
+      const spy = pageStub([]);
+      const { structured, text } = await contract({
+        name_role,
+        name_search: 'José Luís Peña',
+        use_first_name_alias: false,
+        skip: 20,
+      });
+      expect(sentQuery(spy)).toMatchObject({
+        first_name: 'Jose',
+        last_name: 'Pena',
+        use_first_name_alias: 'False',
+      });
+      expect(sentQuery(spy).name_purpose).toBe(name_role === 'provider' ? undefined : 'AO');
+      expect(structured).toMatchObject({ appliedFirstNameAlias: false });
+      for (const surface of [structured.notice, text]) {
+        expect(surface).toContain('first_name "José" was searched as "Jose".');
+        expect(surface).toContain('last_name "Peña" was searched as "Pena".');
+        expect(surface).not.toContain('Luís');
+        expect(surface).toContain('No providers at skip 20');
+      }
+    },
+  );
+
+  it('matches a former name and secondary practice with folded explicit filters', async () => {
+    const spy = pageStub([
+      {
+        ...ROW,
+        other_names: [{ type: 'Former Name', first_name: 'JOSEPH', last_name: 'PENA' }],
+        practiceLocations: [{ address_purpose: 'LOCATION', city: 'CANON CITY', state: 'CO' }],
+      },
+    ]);
+    const { structured, text } = await contract({
+      name_search: 'Joseph Gómez',
+      last_name: 'Pen\u0303a',
+      city: 'Cañon City',
+      limit: 1,
+    });
+    expect(sentQuery(spy)).toMatchObject({ last_name: 'Pena', city: 'Canon City' });
+    expect(structured.providers).toMatchObject([
+      {
+        matchedOtherName: { name: 'JOSEPH PENA' },
+        matchedLocation: { city: 'CANON CITY' },
+      },
+    ]);
+    expect(structured.nextPage).toEqual({ skip: 1, limit: 1 });
+    for (const surface of [structured.notice, text]) {
+      expect(surface).toContain('city "Cañon City" was searched as "Canon City".');
+      expect(surface).toContain('last_name "Pen\u0303a" was searched as "Pena".');
+      expect(surface).not.toContain('Gómez');
+      expect(surface).toContain('matched through an other name');
+    }
+    expect(text).toContain('JOSEPH PENA');
+    expect(text).toContain('CANON CITY');
+  });
+
+  it('preserves punctuation, spacing, wildcard and other scripts on an empty search', async () => {
+    const spy = pageStub([]);
+    const { structured, text } = await contract({
+      organization_name: 'Clínica-É  が*',
+      limit: 201,
+    });
+    expect(sentQuery(spy).organization_name).toBe('Clinica-E  が*');
+    expect(structured.notice).toContain(
+      'organization_name "Clínica-É  が*" was searched as "Clinica-E  が*".',
+    );
+    for (const surface of [structured.notice, text]) {
+      expect(surface).toContain('was clamped');
+      expect(surface).toContain('No providers matched');
+      expect(surface).toContain('Clinica-E  が');
+    }
+  });
+
+  it('escapes caller Markdown only in the rendered notice', async () => {
+    pageStub([]);
+    const { structured, text } = await contract({ last_name: 'Péña<b>' });
+    expect(structured.notice).toContain('Pena<b>');
+    expect(text).toContain('Pena\\<b>');
+  });
+
+  it.each(['ß', 'ø', 'ł', '李', 'が', 'ή', '\u0301', '  \u0301\u0308  '])(
+    'leaves unsupported %j to registry validation',
+    async (last_name) => {
+      const spy = fieldErrorStub('last_name', '05', 'Invalid characters');
+      const { error, text } = await failure({ last_name });
+      expect(sentQuery(spy).last_name).toBe(last_name.trim());
+      expect(error.data.reason).toBe('invalid_search_field');
+      expect(text).toContain('last_name');
+    },
+  );
+
+  it('keeps ASCII overrides and unused tokens out of notices', async () => {
+    const spy = pageStub([ROW]);
+    const { structured } = await contract({
+      name_search: 'José Luís Peña',
+      first_name: 'Joseph',
+      last_name: 'Abate',
+      city: ' ',
+    });
+    expect(sentQuery(spy)).toMatchObject({ first_name: 'Joseph', last_name: 'Abate' });
+    expect(structured.notice).toBeUndefined();
+  });
+});
 
 // ── #26: other-name matches ──────────────────────────────────────────────────
 // https://github.com/cyanheads/npi-providers-mcp-server/issues/26
@@ -3237,8 +3585,9 @@ describe('searchProvidersTool authorized-official name search (#45)', () => {
 // ── #46: plain-language specialty aliases ────────────────────────────────────
 // https://github.com/cyanheads/npi-providers-mcp-server/issues/46
 
-describe('searchProvidersTool plain-language specialty aliases (#46)', () => {
+describe('searchProvidersTool specialty aliases and display names (#46, #57)', () => {
   it.each([
+    ['paramedic', '146L00000X', 'Emergency Medical Technician, Paramedic'],
     ['foot doctor', '213E00000X', 'Podiatrist'],
     ['nursing home', '314000000X', 'Skilled Nursing Facility'],
   ])('specialty "%s" resolves to %s and sends %s', async (specialty, code, description) => {

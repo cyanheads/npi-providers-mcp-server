@@ -34,7 +34,6 @@ import type {
   AuthorizedOfficialSummary,
   MatchedOtherName,
   NppesSearchParams,
-  ProviderLocation,
   ProviderOtherName,
   ProviderRecord,
   ProviderStatus,
@@ -48,6 +47,7 @@ import type {
   RawNppesResult,
   RawNppesTaxonomy,
   RawStatusCode,
+  SearchLocation,
   TaxonomyReference,
 } from './types.js';
 
@@ -263,13 +263,29 @@ function isPracticeLocation(address: RawNppesAddress): boolean {
   return trimmed(address.address_purpose)?.toUpperCase() === 'LOCATION';
 }
 
-/** The city/state/ZIP of an address, each present only when upstream supplied it. */
-function cityStateZip(address: RawNppesAddress | undefined): ProviderLocation {
-  return presentFields({
-    city: trimmed(address?.city),
-    state: trimmed(address?.state),
-    postalCode: trimmed(address?.postal_code),
+/** Secondary practices can omit purpose, but a mailing label rules out practice use. */
+function isSecondaryPractice(address: RawNppesAddress): boolean {
+  return trimmed(address.address_purpose)?.toUpperCase() !== 'MAILING';
+}
+
+/** Only LOCATION rows can supply a practice street, including on an organization. */
+function searchLocation(
+  address: RawNppesAddress | undefined,
+  includeAddress: boolean,
+): SearchLocation {
+  if (!address) return {};
+  const location = presentFields({
+    city: trimmed(address.city),
+    state: trimmed(address.state),
+    postalCode: trimmed(address.postal_code),
   });
+  if (!includeAddress || !isPracticeLocation(address)) return location;
+  const practiceAddress = presentFields({
+    line1: trimmed(address.address_1),
+    line2: trimmed(address.address_2),
+    ...location,
+  });
+  return Object.keys(practiceAddress).length ? { ...location, practiceAddress } : location;
 }
 
 /** "First Middle Last" from whichever parts are present. */
@@ -391,6 +407,16 @@ function taxonomyReference(raw: RawNppesTaxonomy, taxonomy: TaxonomyLookup): Tax
     : { code };
 }
 
+function normalizeTaxonomies(taxes: RawNppesTaxonomy[], taxonomy: TaxonomyLookup) {
+  return taxes.map((t) => ({
+    ...taxonomyReference(t, taxonomy),
+    primary: t.primary === true,
+    ...field('license', trimmed(t.license)),
+    ...field('state', trimmed(t.state)),
+    ...field('taxonomyGroup', trimmed(t.taxonomy_group)),
+  }));
+}
+
 /** The `primary: true` taxonomy, falling back to the first taxonomy when none is flagged. */
 function pickPrimaryTaxonomy(taxes: readonly RawNppesTaxonomy[]): RawNppesTaxonomy | undefined {
   return taxes.find((t) => t.primary) ?? taxes[0];
@@ -459,6 +485,8 @@ function matchedTaxonomy(
 
 /** What one search asked for, as normalizing its rows reads it. */
 interface SummaryContext {
+  includeAddress: boolean;
+  includeTaxonomies: boolean;
   /** The name criteria other-name matching checks a row against. */
   nameCriteria: NameCriteria;
   /** Whether names matched the authorized official (`name_purpose=AO`), whom the rows then name. */
@@ -487,7 +515,7 @@ export class NppesService {
     operation: string,
   ): Promise<RawNppesResult[]> {
     return withRetry(
-      async () => {
+      async ({ signal }) => {
         const url = new URL(`${this.baseUrl}/`);
         url.searchParams.set('version', '2.1');
         for (const [key, value] of Object.entries(query)) {
@@ -495,7 +523,7 @@ export class NppesService {
         }
 
         const response = await fetchWithTimeout(url, this.timeoutMs, ctx, {
-          signal: ctx.signal,
+          signal,
         });
         const text = await response.text();
 
@@ -586,6 +614,8 @@ export class NppesService {
     const results = await this.call(query, ctx, 'nppes.search');
     const officialSearch = params.namePurpose === 'AO';
     const search: SummaryContext = {
+      includeAddress: params.include?.includes('address') === true,
+      includeTaxonomies: params.include?.includes('taxonomies') === true,
       /**
        * An official's name never matches an other name: the registry checks it against
        * the authorized official alone, so only organization_name is other-name criteria.
@@ -652,8 +682,16 @@ export class NppesService {
         'matchesResolvedTaxonomies',
         search.taxonomyCodes && counts ? taxonomies.some(counts) : undefined,
       ),
-      ...cityStateZip((raw.addresses ?? []).find(isPracticeLocation)),
-      practiceLocations: (raw.practiceLocations ?? []).map(cityStateZip),
+      ...field(
+        'taxonomies',
+        search.includeTaxonomies && raw.taxonomies
+          ? normalizeTaxonomies(raw.taxonomies, this.taxonomy)
+          : undefined,
+      ),
+      ...searchLocation(raw.addresses?.find(isPracticeLocation), search.includeAddress),
+      practiceLocations: (raw.practiceLocations ?? [])
+        .filter(isSecondaryPractice)
+        .map((a) => searchLocation(a, search.includeAddress)),
     };
   }
 
@@ -663,8 +701,8 @@ export class NppesService {
    * marked NUCC taxonomy description ({@link taxonomyReference}). The one deliberate
    * omission: for anything not an organization (NPI-2), `addresses` keeps only
    * `LOCATION` rows, so an individual's mailing address and phone (often a home)
-   * never leave the server. `practiceLocations` rows are practice data and pass
-   * through for both types.
+   * never leave the server. Secondary locations can omit their purpose, but
+   * explicit mailing rows there must also be withheld for individuals.
    */
   private normalizeRecord(raw: RawNppesResult): ProviderRecord {
     const type = TYPE_BY_ENUMERATION[raw.enumeration_type];
@@ -682,15 +720,12 @@ export class NppesService {
       type,
       status: STATUS_BY_CODE[basic.status],
       name: assembleName(raw, type),
-      taxonomies: (raw.taxonomies ?? []).map((t) => ({
-        ...taxonomyReference(t, this.taxonomy),
-        primary: t.primary === true,
-        ...field('license', trimmed(t.license)),
-        ...field('state', trimmed(t.state)),
-        ...field('taxonomyGroup', trimmed(t.taxonomy_group)),
-      })),
+      taxonomies: normalizeTaxonomies(raw.taxonomies ?? [], this.taxonomy),
       addresses: addresses.map((a) => this.normalizeAddress(a)),
-      practiceLocations: (raw.practiceLocations ?? []).map((a) => this.normalizeAddress(a)),
+      practiceLocations: (type === 'organization'
+        ? (raw.practiceLocations ?? [])
+        : (raw.practiceLocations ?? []).filter(isSecondaryPractice)
+      ).map((a) => this.normalizeAddress(a)),
       identifiers: (raw.identifiers ?? [])
         .map((i) => ({ identifier: trimmed(i.identifier), raw: i }))
         .filter((x): x is { identifier: string; raw: typeof x.raw } => x.identifier !== undefined)

@@ -9,6 +9,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { headingText } from '@/mcp-server/heading-text.js';
+import { renderProviderTaxonomy, TaxonomySchema } from '@/mcp-server/provider-taxonomy.js';
 import { MAX_LIMIT, MAX_SKIP, nextPage, postalContinuation } from '@/mcp-server/search-window.js';
 import { getNppesService } from '@/services/nppes/nppes-service.js';
 import type { NppesSearchParams, ProviderLocation } from '@/services/nppes/types.js';
@@ -22,6 +23,26 @@ import {
 } from '@/services/taxonomy/taxonomy-service.js';
 import type { TaxonomyEntry } from '@/services/taxonomy/types.js';
 import { recordLimitClamp } from '@/utils/limit-clamp.js';
+
+/**
+ * Decompose only Latin base letters. This leaves other scripts and unattached
+ * marks intact for registry validation and avoids reordering long mark runs.
+ */
+function searchSpelling(
+  field: 'first_name' | 'last_name' | 'organization_name' | 'city',
+  value: string | undefined,
+  notices: string[],
+): string | undefined {
+  if (!value || !/\P{ASCII}/u.test(value)) return value;
+  const spelling = value.replace(/(\p{Script=Latin})\p{M}*/gu, (_, base: string) => {
+    const decomposed = base.normalize('NFD');
+    return decomposed.length > base.length ? decomposed.replace(/\p{M}/gu, '') : base;
+  });
+  if (spelling !== value) {
+    notices.push(`${field} ${JSON.stringify(value)} was searched as ${JSON.stringify(spelling)}.`);
+  }
+  return spelling;
+}
 
 /** Heuristically split a single name string into first/last parts. */
 function splitName(nameSearch: string): { firstName?: string; lastName?: string } {
@@ -85,7 +106,7 @@ function cityMatches(rowCity: string | undefined, requested: string): boolean {
  * `*` on city or postal code as a prefix. An empty request matches every location.
  */
 function locationMatches(location: ProviderLocation, requested: ProviderLocation): boolean {
-  if (requested.state && location.state?.toUpperCase() !== requested.state.toUpperCase()) {
+  if (requested.state && location.state?.toUpperCase() !== requested.state) {
     return false;
   }
   if (requested.city && !cityMatches(location.city, requested.city)) {
@@ -97,14 +118,19 @@ function locationMatches(location: ProviderLocation, requested: ProviderLocation
   return true;
 }
 
-/** Render a location as `City, ST 12345`, omitting absent parts, as escaped Markdown. */
+/** Escape the street and locality together, omitting absent parts. */
 function renderLocation(location: {
+  line1?: string | undefined;
+  line2?: string | undefined;
   city?: string | undefined;
   postalCode?: string | undefined;
   state?: string | undefined;
 }): string {
   const cityState = [location.city, location.state].filter(Boolean).join(', ');
-  return escapeMarkdownInline([cityState, location.postalCode].filter(Boolean).join(' '));
+  const locality = [cityState, location.postalCode].filter(Boolean).join(' ');
+  return escapeMarkdownInline(
+    [location.line1, location.line2, locality].filter(Boolean).join(', '),
+  );
 }
 
 /**
@@ -122,20 +148,10 @@ function renderTaxonomy(taxonomy: {
   return escapeMarkdownInline(`${taxonomy.description ?? 'Unknown'} (${taxonomy.code}${source})`);
 }
 
-const TaxonomyReferenceSchema = z.object({
-  code: z.string().describe('NUCC taxonomy code.'),
-  description: z
-    .string()
-    .optional()
-    .describe(
-      'Description as the registry serves it ("Classification" or "Classification, Specialization"). When the registry serves none, the bundled NUCC text in the same form, marked by descriptionSource. Absent when neither has one.',
-    ),
-  descriptionSource: z
-    .enum(['nucc'])
-    .optional()
-    .describe(
-      '"nucc" when the registry served no description for this code and description comes from the bundled NUCC code set. Absent when the registry supplied it.',
-    ),
+const TaxonomyReferenceSchema = TaxonomySchema.pick({
+  code: true,
+  description: true,
+  descriptionSource: true,
 });
 
 const ProviderRowSchema = z
@@ -160,6 +176,24 @@ const ProviderRowSchema = z
       .optional()
       .describe(
         'The organization\'s authorized official, whose name a name_role "authorized_official" search matched. Present only on the rows of such a search, when the registry records a first or last name for the official.',
+      ),
+    taxonomies: z
+      .array(TaxonomySchema)
+      .optional()
+      .describe(
+        'With include ["taxonomies"], all entries in registry order. An empty list means none listed. An absent list means coverage is unknown.',
+      ),
+    practiceAddress: z
+      .object({
+        line1: z.string().optional().describe('First street line.'),
+        line2: z.string().optional().describe('Second street line.'),
+        city: z.string().optional().describe('Practice city.'),
+        state: z.string().optional().describe('Practice state.'),
+        postalCode: z.string().optional().describe('Practice postal code.'),
+      })
+      .optional()
+      .describe(
+        'With include ["address"], available fields from the matched secondary practice or, on a primary match, the primary practice. Requires a LOCATION label. Never a mailing address.',
       ),
     primaryTaxonomy: TaxonomyReferenceSchema.optional().describe(
       "The provider's primary taxonomy (the entry flagged primary, else the first listed).",
@@ -210,7 +244,7 @@ const ProviderRowSchema = z
 export function createSearchProvidersTool(clampLimits: boolean) {
   return tool('npi_search_providers', {
     description:
-      'Search the NPPES NPI registry for individual practitioners and healthcare organizations by name, organization name, location, provider type, and specialty. Plain-language specialty terms (e.g. "cardiologist", "pediatric cardiologist") resolve through the bundled NUCC taxonomy; the top match\'s search text becomes taxonomy_description, and all resolved candidates are returned in metadata. taxonomy_description also takes a NUCC code, such as one npi_get_provider returns, and searches with that code\'s text. Location belongs in the dedicated city/state/postal_code inputs, not inside specialty. Each provider row includes the NPI, name, primary specialty, city/state/ZIP, type, and active/deactivated status; the NPI is the input for npi_get_provider when the full record is needed. With name_role "authorized_official", first_name, last_name, and name_search match each organization\'s authorized official instead of the provider, the search covers organizations only, and each row names the official in authorizedOfficial. At least one search criterion is required, and the registry rejects state-only searches. When city/state/postal_code are given, only practice addresses are searched, never mailing addresses: a provider is returned only when its primary practice location or one of its other practice locations matches all of them. A provider kept on another practice location names it in matchedLocation. A specialty filter matches any of a provider\'s taxonomies, as a case-insensitive prefix of the taxonomy\'s classification or specialization; text from a resolved specialty or a decoded code returns only rows holding a code in resolvedTaxonomies (a classification-level code counts its whole classification, and a code newer than the bundled NUCC set counts only toward a classification-level code of its classification), and a row matched through a taxonomy other than its primary names it in matchedTaxonomy. Name searches also match former and other names, sorted by current name; such a row names the matching name in matchedOtherName. The registry never reports a true match total, and one search reaches only its first 1200 matches: a full page names the next in nextPage, and the terminal window (skip 1000, limit 200) returns continuationPostalCodes, the postal_code values that continue the search.',
+      'Search the NPPES NPI registry for individual practitioners and healthcare organizations by name, organization name, location, provider type, and specialty. Plain-language specialty terms (e.g. "cardiologist", "pediatric cardiologist") resolve through the bundled NUCC taxonomy; the top match\'s search text becomes taxonomy_description, and all resolved candidates are returned in metadata. taxonomy_description also takes a NUCC code, such as one npi_get_provider returns, and searches with that code\'s text. Location belongs in the dedicated city/state/postal_code inputs, not inside specialty. Use include to add the matched practice address, full taxonomies, or both. Each provider row includes the NPI, name, primary specialty, city/state/ZIP, type, and active/deactivated status; the NPI is the input for npi_get_provider when the full record is needed. With name_role "authorized_official", first_name, last_name, and name_search match each organization\'s authorized official instead of the provider, the search covers organizations only, and each row names the official in authorizedOfficial. At least one search criterion is required, and the registry rejects state-only searches. When city/state/postal_code are given, only practice addresses are searched, never mailing addresses: a provider is returned only when its primary practice location or one of its other practice locations matches all of them. A provider kept on another practice location names it in matchedLocation. A specialty filter matches any of a provider\'s taxonomies, as a case-insensitive prefix of the taxonomy\'s classification or specialization; text from a resolved specialty or a decoded code returns only rows holding a code in resolvedTaxonomies (a classification-level code counts its whole classification, and a code newer than the bundled NUCC set counts only toward a classification-level code of its classification), and a row matched through a taxonomy other than its primary names it in matchedTaxonomy. Name searches also match former and other names, sorted by current name; such a row names the matching name in matchedOtherName. The registry never reports a true match total, and one search reaches only its first 1200 matches: a full page names the next in nextPage, and the terminal window (skip 1000, limit 200) returns continuationPostalCodes, the postal_code values that continue the search.',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
     errors: [
@@ -274,19 +308,19 @@ export function createSearchProvidersTool(clampLimits: boolean) {
         .string()
         .optional()
         .describe(
-          "One person's name: the provider's, or the authorized official's under name_role \"authorized_official\". The first token becomes first_name and the last token becomes last_name; use first_name/last_name when middle names or multi-part surnames matter.",
+          "One person's name: the provider's, or the authorized official's under name_role \"authorized_official\". The first token becomes first_name and the last token becomes last_name; use first_name/last_name when middle names or multi-part surnames matter. Latin accents are removed before searching.",
         ),
       first_name: z
         .string()
         .optional()
         .describe(
-          'Individual first name, or the authorized official\'s under name_role "authorized_official". Trailing wildcard "*" allowed with at least 2 leading characters.',
+          'Individual first name, or the authorized official\'s under name_role "authorized_official". Trailing wildcard "*" allowed with at least 2 leading characters. Latin accents are removed before searching.',
         ),
       last_name: z
         .string()
         .optional()
         .describe(
-          'Individual last name, or the authorized official\'s under name_role "authorized_official". Trailing wildcard "*" allowed with at least 2 leading characters.',
+          'Individual last name, or the authorized official\'s under name_role "authorized_official". Trailing wildcard "*" allowed with at least 2 leading characters. Latin accents are removed before searching.',
         ),
       name_role: z
         .enum(['provider', 'authorized_official'])
@@ -304,7 +338,7 @@ export function createSearchProvidersTool(clampLimits: boolean) {
         .string()
         .optional()
         .describe(
-          'Organization name (implies provider_type organization; combines with first_name, last_name, or name_search only under name_role "authorized_official"). Trailing wildcard "*" allowed with at least 2 leading characters.',
+          'Organization name (implies provider_type organization; combines with first_name, last_name, or name_search only under name_role "authorized_official"). Trailing wildcard "*" allowed with at least 2 leading characters. Latin accents are removed before searching.',
         ),
       provider_type: z
         .enum(['individual', 'organization'])
@@ -332,19 +366,19 @@ export function createSearchProvidersTool(clampLimits: boolean) {
         )
         .optional()
         .describe(
-          'Practice-location city, case-insensitive. A trailing "*" after at least 2 characters matches every city starting with them (e.g. "SAN F*").',
+          'Practice-location city, case-insensitive. A trailing "*" after at least 2 characters matches every city starting with them (e.g. "SAN F*"). Latin accents are removed before searching.',
         ),
       state: z
         .union([
           z.literal(''),
           z
             .string()
-            .regex(/^[A-Z]{2}$/, 'State must be a 2-letter uppercase code (e.g. "WA").')
-            .describe('2-letter state code (e.g. "WA").'),
+            .regex(/^[A-Za-z]{2}$/, 'State must be two ASCII letters (e.g. "WA" or "wa").')
+            .describe('Two ASCII letters in either case (e.g. "WA" or "wa").'),
         ])
         .optional()
         .describe(
-          '2-letter state code (e.g. "WA"). The registry rejects state-only searches, so another criterion is required. A blank value is treated as omitted.',
+          'Two-letter state code in either case (e.g. "WA" or "wa"). The registry rejects state-only searches, so another criterion is required. A blank value is treated as omitted.',
         ),
       postal_code: z
         .string()
@@ -355,6 +389,12 @@ export function createSearchProvidersTool(clampLimits: boolean) {
         .optional()
         .describe(
           'Practice-location postal code: a 5-digit ZIP (also matching the ZIP+4 codes that extend it), a 9-digit ZIP+4 (ddddd-dddd accepted), or a 2–9 digit prefix with one trailing "*" (e.g. "98*", "981*"). Any other 2–4 or 6–8 digit string is matched exactly, as a non-US postcode is: "981" finds only an address recorded as exactly 981, and "981*" is the ZIP prefix. A ZIP+4 prefix (6+ digits) never matches a practice address recorded with only a 5-digit ZIP. A lettered postal code (Canadian, UK) matches only some providers recorded with it; search those by city. A blank value is treated as omitted.',
+        ),
+      include: z
+        .array(z.enum(['address', 'taxonomies']))
+        .optional()
+        .describe(
+          'Add "address" for practiceAddress or "taxonomies" for all registry taxonomies, or request both. Omit or pass [] for compact rows.',
         ),
       limit: (clampLimits ? z.number().int().min(1) : z.number().int().min(1).max(200))
         .default(10)
@@ -439,11 +479,18 @@ export function createSearchProvidersTool(clampLimits: boolean) {
         .string()
         .optional()
         .describe(
-          'Guidance — the page-size-not-total caveat, the next page or terminal-window continuation procedure, other-name, matched-taxonomy, location-filter, and resolved-code-filter counts, a lettered postal_code\'s partial matching, or how to broaden an empty result (for an exactly matched partial ZIP, its trailing-"*" form).',
+          'Guidance — searched spellings after accent removal, the page-size-not-total caveat, the next page or terminal-window continuation procedure, other-name, matched-taxonomy, location-filter, and resolved-code-filter counts, a lettered postal_code\'s partial matching, or how to broaden an empty result (for an exactly matched partial ZIP, its trailing-"*" form).',
         ),
     },
 
     enrichmentTrailer: {
+      notice: {
+        render: (notice) => {
+          if (!notice) return '';
+          // Only spelling notices contain caller text. Preserve authored postal wildcards.
+          return `> ${notice.includes(' was searched as ') ? escapeMarkdownInline(notice) : notice}`;
+        },
+      },
       appliedFirstNameAlias: {
         render: (enabled) => (enabled === undefined ? '' : `**First-name aliases:** ${enabled}`),
       },
@@ -504,9 +551,23 @@ export function createSearchProvidersTool(clampLimits: boolean) {
 
       // Derive name parts (explicit fields win over the convenience shortcut).
       const fromShortcut = input.name_search?.trim() ? splitName(input.name_search) : {};
-      const firstName = input.first_name?.trim() || fromShortcut.firstName;
-      const lastName = input.last_name?.trim() || fromShortcut.lastName;
-      const organizationName = input.organization_name?.trim();
+      // ctx.enrich.notice is last-wins, so assemble one notice from fragments.
+      const noticeParts: string[] = [];
+      const firstName = searchSpelling(
+        'first_name',
+        input.first_name?.trim() || fromShortcut.firstName,
+        noticeParts,
+      );
+      const lastName = searchSpelling(
+        'last_name',
+        input.last_name?.trim() || fromShortcut.lastName,
+        noticeParts,
+      );
+      const organizationName = searchSpelling(
+        'organization_name',
+        input.organization_name?.trim(),
+        noticeParts,
+      );
 
       // The registry refuses name_purpose=AO without a first or last name (its error 17).
       if (officialSearch && !firstName && !lastName) {
@@ -610,8 +671,8 @@ export function createSearchProvidersTool(clampLimits: boolean) {
       else if (input.provider_type === 'organization') enumerationType = 'NPI-2';
       else if (organizationName || officialSearch) enumerationType = 'NPI-2';
 
-      const city = input.city?.trim();
-      const state = input.state?.trim();
+      const city = searchSpelling('city', input.city?.trim(), noticeParts);
+      const state = input.state?.toUpperCase();
       const postalCode = normalizePostalCode(input.postal_code);
 
       // Mirror the API's "no valid search criteria" rule, and its state-only rejection,
@@ -632,6 +693,7 @@ export function createSearchProvidersTool(clampLimits: boolean) {
           applied: limit,
         });
       const params: NppesSearchParams = {
+        ...(input.include ? { include: input.include } : {}),
         limit,
         skip: input.skip,
         ...(enumerationType ? { enumerationType } : {}),
@@ -668,16 +730,14 @@ export function createSearchProvidersTool(clampLimits: boolean) {
        * secondary practice location carries it as matchedLocation, so the primary
        * address is never the only location shown for it.
        */
-      const requested: ProviderLocation = {
-        ...(city ? { city } : {}),
-        ...(state ? { state } : {}),
-        ...(postalCode ? { postalCode } : {}),
-      };
       const rawCount = providers.length;
       const providersInLocation = providers.flatMap(({ practiceLocations, ...row }) => {
-        if (locationMatches(row, requested)) return [row];
-        const matchedLocation = practiceLocations.find((l) => locationMatches(l, requested));
-        return matchedLocation ? [{ ...row, matchedLocation }] : [];
+        if (locationMatches(row, params)) return [row];
+        const match = practiceLocations.find((l) => locationMatches(l, params));
+        if (!match) return [];
+        const { practiceAddress, ...matchedLocation } = match;
+        const { practiceAddress: _primaryAddress, ...summary } = row;
+        return [{ ...summary, matchedLocation, ...(practiceAddress ? { practiceAddress } : {}) }];
       });
       const filteredOut = rawCount - providersInLocation.length;
 
@@ -703,8 +763,6 @@ export function createSearchProvidersTool(clampLimits: boolean) {
         ctx.enrich.truncated({ shown: providersShown.length, cap: limit });
       }
 
-      // ctx.enrich.notice is last-wins, so assemble one notice from fragments.
-      const noticeParts: string[] = [];
       if (clamped)
         noticeParts.push(
           `Requested limit ${input.limit} was clamped to ${limit}, the registry's maximum page size.`,
@@ -831,11 +889,18 @@ export function createSearchProvidersTool(clampLimits: boolean) {
         if (p.matchedLocation) {
           lines.push(`**Matched practice location:** ${renderLocation(p.matchedLocation)}`);
         }
+        if (p.practiceAddress) {
+          lines.push(`**Practice address:** ${renderLocation(p.practiceAddress)}`);
+        }
         if (p.matchedOtherName) {
           const { name, type } = p.matchedOtherName;
           lines.push(
             `**Matched other name:** ${escapeMarkdownInline(`${name}${type ? ` (${type})` : ''}`)}`,
           );
+        }
+        if (p.taxonomies) {
+          lines.push(p.taxonomies.length ? '\n**Taxonomies:**' : '**Taxonomies:** None listed.');
+          for (const t of p.taxonomies) lines.push(renderProviderTaxonomy(t));
         }
       }
       return [{ type: 'text', text: lines.join('\n') }];

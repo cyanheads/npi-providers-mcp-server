@@ -302,6 +302,11 @@ export interface ProviderLocation {
   state?: string;
 }
 
+/** Keep street details attached to the location that supplied them until filtering. */
+export interface SearchLocation extends ProviderLocation {
+  practiceAddress?: Pick<ProviderAddress, 'line1' | 'line2' | 'city' | 'state' | 'postalCode'>;
+}
+
 /** The other name a search row matched through: its assembled name and NPPES name type. */
 export interface MatchedOtherName {
   name: string;
@@ -326,7 +331,7 @@ export interface AuthorizedOfficialSummary {
  * counting toward them); `authorizedOfficial` only on the rows of an authorized-official
  * name search, when the registry records a first or last name for the official.
  */
-export interface ProviderSummary extends ProviderLocation {
+export interface ProviderSummary extends SearchLocation {
   authorizedOfficial?: AuthorizedOfficialSummary;
   credential?: string;
   matchedOtherName?: MatchedOtherName;
@@ -340,9 +345,10 @@ export interface ProviderSummary extends ProviderLocation {
   matchesResolvedTaxonomies?: boolean;
   name: string;
   npi: string;
-  practiceLocations: ProviderLocation[];
+  practiceLocations: SearchLocation[];
   primaryTaxonomy?: TaxonomyReference;
   status: ProviderStatus;
+  taxonomies?: ProviderTaxonomy[];
   type: ProviderType;
 }
 
@@ -351,6 +357,7 @@ export interface NppesSearchParams {
   city?: string;
   enumerationType?: 'NPI-1' | 'NPI-2';
   firstName?: string;
+  include?: readonly ('address' | 'taxonomies')[];
   lastName?: string;
   limit: number;
   /**

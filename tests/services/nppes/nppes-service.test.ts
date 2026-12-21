@@ -990,6 +990,48 @@ describe('NppesService.search', () => {
     });
   });
 
+  it('keeps selected search details local and distinguishes missing taxonomies from [] (#61)', async () => {
+    const sparse = {
+      number: 1234567893,
+      enumeration_type: 'NPI-2',
+      basic: { status: 'A' },
+      addresses: [{ address_purpose: 'MAILING', address_1: 'PO BOX' }],
+    };
+    const spy = stubJson({
+      results: [
+        ...FULL_INDIVIDUAL.results,
+        sparse,
+        { ...sparse, taxonomies: null },
+        { ...sparse, taxonomies: [] },
+      ],
+    });
+    const rows = await svc.search(
+      { lastName: 'ABATE', limit: 10, skip: 0, include: ['address', 'taxonomies'] },
+      ctx,
+    );
+    expect(rows[0]?.practiceAddress).toEqual({
+      line1: '123 Main St',
+      city: 'Seattle',
+      state: 'WA',
+      postalCode: '98101',
+    });
+    expect(rows[0]?.taxonomies).toEqual([
+      {
+        code: '207RC0000X',
+        description: 'Internal Medicine, Cardiovascular Disease',
+        primary: true,
+        license: '12345',
+        state: 'WA',
+      },
+    ]);
+    for (const row of rows.slice(1)) expect(row).not.toHaveProperty('practiceAddress');
+    expect(rows[1]).not.toHaveProperty('taxonomies');
+    expect(rows[2]).not.toHaveProperty('taxonomies');
+    expect(rows[3]?.taxonomies).toEqual([]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(String(spy.mock.calls[0]?.[0])).not.toContain('include');
+  });
+
   it('returns compact summary rows', async () => {
     stubJson(FULL_INDIVIDUAL);
     const rows = await svc.search(
@@ -1007,6 +1049,8 @@ describe('NppesService.search', () => {
       state: 'WA',
     });
     expect(rows[0]?.primaryTaxonomy?.code).toBe('207RC0000X');
+    expect(rows[0]).not.toHaveProperty('practiceAddress');
+    expect(rows[0]).not.toHaveProperty('taxonomies');
   });
 
   it('returns an empty array when the registry returns no results', async () => {
