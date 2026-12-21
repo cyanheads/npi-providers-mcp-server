@@ -1,6 +1,6 @@
 /**
  * @fileoverview npi://provider/{npi} — a single provider's decoded NPPES record by
- * NPI. The resource twin of npi_get_provider for one NPI.
+ * NPI. Registry misses do not trigger a CMS report download.
  * @module mcp-server/resources/definitions/provider.resource
  */
 
@@ -13,7 +13,7 @@ export const providerResource = resource('npi://provider/{npi}', {
   name: 'npi-provider',
   title: 'NPI provider record',
   description:
-    'A single provider\'s decoded NPPES record by NPI number — the resource twin of npi_get_provider for one NPI: the registry\'s professional-practice data, keeping only LOCATION address rows for individual providers (their mailing address is withheld). A taxonomy description the registry leaves blank comes from the bundled NUCC code set, marked descriptionSource "nucc". Read-only, stable URI, useful as injectable context when an NPI is already known.',
+    'Read a single NPI from the NPPES registry. This registry-only lookup returns no_record on a miss without consulting the CMS deactivation report. Read-only, stable URI for a known NPI. Individuals retain only LOCATION rows in addresses and all secondary practiceLocations except those marked MAILING. Organizations retain both lists in full. A taxonomy description the registry leaves blank comes from the bundled NUCC code set, marked descriptionSource "nucc".',
   mimeType: 'application/json',
   params: z.object({
     npi: z
@@ -28,8 +28,9 @@ export const providerResource = resource('npi://provider/{npi}', {
     {
       reason: 'no_record',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The NPI has a valid check digit but no NPPES record (deactivated or never enumerated).',
-      recovery: 'Verify the NPI; search by name with npi_search_providers to find a valid one.',
+      when: 'The NPI has a valid check digit but no NPPES registry record.',
+      recovery:
+        'Verify the NPI by searching by name with npi_search_providers. Use npi_get_provider to check the monthly CMS report for a deactivation date.',
     },
     {
       reason: 'invalid_npi_format',

@@ -10,6 +10,8 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { ErrorHandler, escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { headingText } from '@/mcp-server/heading-text.js';
 import { hasValidNpiCheckDigit } from '@/mcp-server/npi-check-digit.js';
+import { renderProviderTaxonomy, TaxonomySchema } from '@/mcp-server/provider-taxonomy.js';
+import { deactivationReport } from '@/services/nppes/deactivation-report.js';
 import { getNppesService } from '@/services/nppes/nppes-service.js';
 import type { ProviderRecord } from '@/services/nppes/types.js';
 import { recordLimitClamp } from '@/utils/limit-clamp.js';
@@ -24,35 +26,13 @@ const NpiString = z
     'A 10-digit National Provider Identifier whose last digit is its check digit (Luhn over the number prefixed with 80840).',
   );
 
-const TaxonomySchema = z
-  .object({
-    code: z.string().describe('Taxonomy code.'),
-    description: z
-      .string()
-      .optional()
-      .describe(
-        'Taxonomy description as the registry serves it ("Classification" or "Classification, Specialization"). When the registry serves none, the bundled NUCC text in the same form, marked by descriptionSource. Absent when neither has one.',
-      ),
-    descriptionSource: z
-      .enum(['nucc'])
-      .optional()
-      .describe(
-        '"nucc" when the registry served no description for this code and description comes from the bundled NUCC code set. Absent when the registry supplied it.',
-      ),
-    primary: z.boolean().describe("Whether this is the provider's primary taxonomy."),
-    license: z.string().optional().describe('License number for this taxonomy, when present.'),
-    state: z.string().optional().describe('License state for this taxonomy, when present.'),
-    taxonomyGroup: z.string().optional().describe('Taxonomy group, when present.'),
-  })
-  .describe('A taxonomy (specialty) on the record.');
-
 const AddressSchema = z
   .object({
     purpose: z
       .string()
       .optional()
       .describe(
-        'Address purpose: LOCATION (practice) or MAILING. Only LOCATION rows are kept for individual providers; organizations also carry MAILING.',
+        'Address purpose, such as LOCATION (practice) or MAILING. Secondary practices may omit it.',
       ),
     addressType: z.string().optional().describe('Address type (DOM domestic or FOR foreign).'),
     line1: z.string().optional().describe('Address line 1.'),
@@ -65,7 +45,7 @@ const AddressSchema = z
     telephoneNumber: z.string().optional().describe('Telephone number, when present.'),
     faxNumber: z.string().optional().describe('Fax number, when present.'),
   })
-  .describe('A practice (LOCATION) address, or an organization mailing address.');
+  .describe('A practice address or an organization mailing address.');
 
 const IdentifierSchema = z
   .object({
@@ -191,7 +171,9 @@ const FullProviderRecordSchema = z
       ),
     practiceLocations: z
       .array(AddressSchema)
-      .describe('Additional practice locations, when present.'),
+      .describe(
+        'Additional practices, including those without a purpose label. Rows marked MAILING are withheld for individuals.',
+      ),
     identifiers: z
       .array(IdentifierSchema)
       .describe('Secondary identifiers (Medicaid, etc.), when present.'),
@@ -199,7 +181,7 @@ const FullProviderRecordSchema = z
     endpoints: z.array(EndpointSchema).describe('FHIR / Direct endpoints, when present.'),
   })
   .describe(
-    "A decoded NPPES provider record — the registry's professional-practice data. Only LOCATION address rows are kept for individual providers.",
+    "A decoded NPPES provider record — the registry's professional-practice data. Individuals retain only LOCATION rows in addresses and all secondary practiceLocations except those marked MAILING. Organizations retain both lists in full.",
   );
 
 /** Map a domain record to the output shape (domain already omits absent fields). */
@@ -257,20 +239,7 @@ function renderRecord(r: z.infer<typeof FullProviderRecordSchema>): string {
 
   if (r.taxonomies.length) {
     lines.push('\n**Taxonomies:**');
-    for (const t of r.taxonomies) {
-      const extra = [
-        t.primary ? 'primary' : undefined,
-        t.descriptionSource === 'nucc' ? 'description from NUCC' : undefined,
-        t.license && `license ${t.license}`,
-        t.state && `state ${t.state}`,
-        t.taxonomyGroup && `group ${t.taxonomyGroup}`,
-      ]
-        .filter(Boolean)
-        .join(', ');
-      lines.push(
-        `- ${escapeMarkdownInline(`${t.description ?? 'Unknown'} (${t.code})${extra ? ` — ${extra}` : ''}`)}`,
-      );
-    }
+    for (const t of r.taxonomies) lines.push(renderProviderTaxonomy(t));
   }
 
   const renderAddrs = (label: string, addrs: typeof r.addresses) => {
@@ -361,7 +330,7 @@ function renderRecord(r: z.infer<typeof FullProviderRecordSchema>): string {
 /** Build the batch schema using the configured raw-entry limit. */
 export function createGetProviderTool(clampLimits: boolean) {
   return tool('npi_get_provider', {
-    description: `Fetch NPPES records from up to ${clampLimits ? 100 : 10} raw NPI entries per call. Deduplicate in input order, validate check digits, and look up the first 10 distinct valid NPIs; remaining valid NPIs are listed in unprocessed and are never looked up. Decodes an NPI from a claim, prescription, or another health data source into the provider's professional-practice profile: every taxonomy with its primary flag, license number and state (a description the registry leaves blank comes from the bundled NUCC code set, marked descriptionSource "nucc"); practice addresses with phone and fax (only LOCATION rows are kept for individual providers, so their mailing address is withheld; organizations also carry their mailing address); credential, sex, sole-proprietor flag; enumeration and last-updated dates; active/deactivated status; secondary identifiers (Medicaid, etc.); and FHIR/Direct endpoints. Each NPI must be 10 digits with a valid check digit (its last digit); every NPI failing the check digit lands in invalid and is never looked up. Reports partial success: valid NPIs with no registry record (deactivated or never enumerated) land in notFound, while NPIs whose lookup hit an upstream error (registry unavailable, timeout) land in errored — kept distinct from confirmed misses — rather than failing the whole call.`,
+    description: `Fetch NPPES records from up to ${clampLimits ? 100 : 10} raw NPI entries per call. Deduplicate in input order, validate check digits, and look up the first 10 distinct valid NPIs; remaining valid NPIs are listed in unprocessed and are never looked up. Decodes an NPI from a claim, prescription, or another health data source into the provider's professional-practice profile: every taxonomy with its primary flag, license number and state (a description the registry leaves blank comes from the bundled NUCC code set, marked descriptionSource "nucc"); practice addresses with phone and fax (individual mailing addresses are withheld and organization mailing addresses are retained); credential, sex, sole-proprietor flag; enumeration and last-updated dates; active/deactivated status; secondary identifiers (Medicaid, etc.); and FHIR/Direct endpoints. Each NPI must be 10 digits with a valid check digit (its last digit); every NPI failing the check digit lands in invalid and is never looked up. Confirmed registry misses land in notFound. The monthly CMS report can identify a deactivation and its date even when no records resolve. Other misses have unknown status. Registry failures land in errored when a record resolves, otherwise the call returns the registry error.`,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     // The natural key for one provider number; agents send it, and npi_numbers, for npis.
     inputAliases: { npi: 'npis', npi_numbers: 'npis' },
@@ -370,9 +339,9 @@ export function createGetProviderTool(clampLimits: boolean) {
       {
         reason: 'none_found',
         code: JsonRpcErrorCode.NotFound,
-        when: 'Every attempted NPI lookup returned a confirmed no-record response — none failed with an upstream error (those surface as the underlying service/timeout error instead). Unprocessed NPIs remain unresolved.',
+        when: 'All attempted registry lookups returned no record and no CMS deactivation was established. Unprocessed NPIs remain unresolved.',
         recovery:
-          'Verify the NPI(s); deactivated or never-enumerated numbers return nothing. Search by name to confirm.',
+          'Verify the NPI(s) or search by name. A registry miss alone leaves status unknown.',
       },
       {
         reason: 'invalid_npi_format',
@@ -408,17 +377,27 @@ export function createGetProviderTool(clampLimits: boolean) {
           'Distinct valid NPIs beyond the first 10, in input order; not looked up. Present only when the lookup limit is exceeded.',
         ),
       found: z.array(FullProviderRecordSchema).describe('Decoded records for NPIs that resolved.'),
+      deactivationReportDate: z.iso
+        .date()
+        .optional()
+        .describe(
+          'As-of date of the monthly CMS report consulted for registry misses, even if none matched.',
+        ),
       notFound: z
         .array(
           z
             .object({
               npi: z.string().describe('The requested NPI with no record.'),
               reason: z.string().describe('Why it returned nothing (e.g. no registry record).'),
+              deactivatedOn: z.iso
+                .date()
+                .optional()
+                .describe('Deactivation date when CMS lists this NPI and reason is deactivated.'),
             })
             .describe('A requested NPI that returned no record.'),
         )
         .describe(
-          'NPIs with a valid check digit that returned no record (deactivated or never enumerated). A confirmed absence, not a failure.',
+          'Confirmed registry misses. Status is unknown unless the monthly CMS report supplies a deactivation date.',
         ),
       errored: z
         .array(
@@ -479,10 +458,13 @@ export function createGetProviderTool(clampLimits: boolean) {
         });
       const nppes = getNppesService();
 
+      // Only optional CMS work gives way as the default 60 s client timeout approaches.
+      const reportDeadlineMs = Date.now() + 52_000;
       const settled = await Promise.allSettled(lookups.map((npi) => nppes.getByNumber(npi, ctx)));
+      ctx.signal.throwIfAborted();
 
       const found: z.infer<typeof FullProviderRecordSchema>[] = [];
-      const notFound: { npi: string; reason: string }[] = [];
+      const misses: string[] = [];
       const errored: { npi: string; reason: string }[] = [];
       const failures: unknown[] = [];
 
@@ -494,7 +476,7 @@ export function createGetProviderTool(clampLimits: boolean) {
         const npi = lookups[idx] as string;
         if (res.status === 'fulfilled') {
           if (res.value) found.push(toFullRecord(res.value));
-          else notFound.push({ npi, reason: 'No record in the NPPES registry for this NPI.' });
+          else misses.push(npi);
         } else {
           errored.push({
             npi,
@@ -504,7 +486,22 @@ export function createGetProviderTool(clampLimits: boolean) {
         }
       }
 
-      if (found.length === 0) {
+      const report = misses.length
+        ? await deactivationReport.read(ctx.signal, reportDeadlineMs - Date.now())
+        : undefined;
+      ctx.signal.throwIfAborted();
+      const notFound = misses.map((npi) => {
+        const deactivatedOn = report?.dates.get(npi);
+        return deactivatedOn
+          ? { npi, reason: 'deactivated', deactivatedOn }
+          : { npi, reason: 'No record in the NPPES registry for this NPI.' };
+      });
+      const evidence = report ? { deactivationReportDate: report.asOf } : {};
+      const notice = report
+        ? 'Status is unknown for registry misses without a reported deactivation date.'
+        : 'The monthly CMS deactivation report was unavailable within this call’s time budget. Status is unknown for registry misses.';
+
+      if (found.length === 0 && (failures.length || !notFound.some((row) => row.deactivatedOn))) {
         // Any operational failure means we can't honestly claim the batch was absent —
         // surface the real upstream error (its code, reason, and recovery) instead of
         // none_found. Only when every miss is a confirmed absence do we throw none_found.
@@ -517,14 +514,27 @@ export function createGetProviderTool(clampLimits: boolean) {
           invalid.length > 0
             ? ` ${invalid.length} failed the NPI check digit and were not looked up: ${invalidList}.`
             : '';
-        const errorData = { invalid, ...(unprocessed.length > 0 ? { unprocessed } : {}) };
+        const details = notFound
+          .map(
+            (row) =>
+              `${row.npi}: ${row.reason}${row.deactivatedOn ? ` on ${row.deactivatedOn}.` : ''}`,
+          )
+          .join(' ');
+        const reportNote = misses.length
+          ? ` ${report ? `CMS deactivation report as of ${report.asOf}. ` : ''}${details} ${notice}`
+          : '';
+        const errorData = {
+          invalid,
+          ...(unprocessed.length > 0 ? { unprocessed } : {}),
+          ...(misses.length ? { notFound, ...evidence, notice } : {}),
+        };
         if (failures.length > 0) {
           const failure = failures[0];
-          if (invalid.length === 0 && unprocessed.length === 0) throw failure;
+          if (!misses.length && invalid.length === 0 && unprocessed.length === 0) throw failure;
           const classified = ErrorHandler.classifyOnly(failure);
           throw new McpError(
             classified.code,
-            `${classified.message}${invalidNote}${remainderNote}`,
+            `${classified.message}${invalidNote}${remainderNote}${reportNote}`,
             { ...(failure instanceof McpError ? failure.data : classified.data), ...errorData },
             { cause: failure },
           );
@@ -538,7 +548,7 @@ export function createGetProviderTool(clampLimits: boolean) {
         }
         throw ctx.fail(
           'none_found',
-          `None of the ${lookups.length} attempted valid NPI lookup(s) returned a record.${invalidNote}${remainderNote}`,
+          `None of the ${lookups.length} attempted valid NPI lookup(s) returned a record.${invalidNote}${remainderNote}${reportNote}`,
           errorData,
         );
       }
@@ -555,9 +565,7 @@ export function createGetProviderTool(clampLimits: boolean) {
         );
       }
       if (notFound.length > 0) {
-        notices.push(
-          `${notFound.length} of ${unique.length} NPI(s) returned no record — deactivated or never enumerated.`,
-        );
+        notices.push(`${notFound.length} of ${unique.length} NPI(s) returned no record. ${notice}`);
       }
       if (errored.length > 0) {
         notices.push(
@@ -569,6 +577,7 @@ export function createGetProviderTool(clampLimits: boolean) {
       return {
         found,
         notFound,
+        ...evidence,
         errored,
         invalid,
         ...(unprocessed.length > 0 ? { unprocessed } : {}),
@@ -585,7 +594,15 @@ export function createGetProviderTool(clampLimits: boolean) {
         `- **${escapeMarkdownInline(row.npi)}**: ${escapeMarkdownInline(row.reason)}`;
       if (result.notFound.length > 0) {
         lines.push('\n## Not found');
-        for (const nf of result.notFound) lines.push(reasonItem(nf));
+        if (result.deactivationReportDate)
+          lines.push(
+            `CMS deactivation report as of ${escapeMarkdownInline(result.deactivationReportDate)}`,
+          );
+        for (const nf of result.notFound)
+          lines.push(
+            reasonItem(nf) +
+              (nf.deactivatedOn ? ` on ${escapeMarkdownInline(nf.deactivatedOn)}` : ''),
+          );
       }
       if (result.errored.length > 0) {
         lines.push('\n## Errored (upstream failure — unresolved, not absent; retry)');

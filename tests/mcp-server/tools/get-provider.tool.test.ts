@@ -9,11 +9,12 @@
 import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, type McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createGetProviderTool,
   getProviderTool,
 } from '@/mcp-server/tools/definitions/get-provider.tool.js';
+import { deactivationReport } from '@/services/nppes/deactivation-report.js';
 import { initNppesService, NppesService } from '@/services/nppes/nppes-service.js';
 import type { ProviderRecord } from '@/services/nppes/types.js';
 import { initTaxonomyService } from '@/services/taxonomy/taxonomy-service.js';
@@ -31,6 +32,13 @@ beforeAll(() => {
 });
 
 const ctx = () => createMockContext({ errors: getProviderTool.errors });
+
+beforeEach(() => {
+  vi.spyOn(deactivationReport, 'read').mockResolvedValue({
+    asOf: '2026-12-14',
+    dates: new Map([['1407028269', '2026-11-08']]),
+  });
+});
 
 function recordFor(npi: string) {
   return {
@@ -119,6 +127,199 @@ afterEach(() => {
 });
 
 describe('getProviderTool', () => {
+  it('returns dated CMS matches alongside unresolved registry misses (#60)', async () => {
+    stubByNpi(new Set());
+    const result = await runToolContract(getProviderTool, { npis: ['1407028269', '1234567893'] });
+    expect(result.structuredContent).toMatchObject({
+      found: [],
+      notFound: [
+        { npi: '1407028269', reason: 'deactivated', deactivatedOn: '2026-11-08' },
+        { npi: '1234567893', reason: 'No record in the NPPES registry for this NPI.' },
+      ],
+      deactivationReportDate: '2026-12-14',
+      errored: [],
+      invalid: [],
+      totalCount: 0,
+    });
+    for (const value of ['1407028269', '1234567893', '2026-11-08', '2026-12-14', 'unknown'])
+      expect(textOf(result.content)).toContain(value);
+  });
+  it('prefers the live registry record even when a different miss consults CMS', async () => {
+    stubByNpi(new Set(['1407028269']));
+    const result = await runToolContract(getProviderTool, { npis: ['1407028269', '1234567893'] });
+    expect(result.structuredContent).toMatchObject({
+      found: [{ npi: '1407028269', status: 'active' }],
+      notFound: [{ npi: '1234567893' }],
+      totalCount: 1,
+      deactivationReportDate: '2026-12-14',
+    });
+    expect(textOf(result.content)).toContain('2026-12-14');
+    expect(JSON.stringify(result)).not.toMatch(/deactivatedOn|2026-11-08/);
+  });
+
+  it('retains report evidence on a registry failure with no hits', async () => {
+    vi.spyOn(NppesService.prototype, 'getByNumber').mockImplementation(async (npi) => {
+      if (npi === '1407028269') return null;
+      throw serviceUnavailable('Registry unavailable', {
+        reason: 'upstream_probe',
+        retryable: true,
+      });
+    });
+    const result = await runToolContract(getProviderTool, { npis: ['1407028269', '1720034424'] });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: {
+          reason: 'upstream_probe',
+          retryable: true,
+          deactivationReportDate: '2026-12-14',
+          notFound: [{ npi: '1407028269', reason: 'deactivated', deactivatedOn: '2026-11-08' }],
+        },
+      },
+    });
+    for (const value of ['Registry unavailable', '1407028269', '2026-11-08', '2026-12-14'])
+      expect(textOf(result.content)).toContain(value);
+  });
+
+  it('retains the report date on none_found', async () => {
+    stubByNpi(new Set());
+    const result = await runToolContract(getProviderTool, { npis: '1234567893' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'none_found',
+          deactivationReportDate: '2026-12-14',
+          notFound: [{ npi: '1234567893' }],
+        },
+      },
+    });
+    for (const value of ['1234567893', 'unknown', '2026-12-14'])
+      expect(textOf(result.content)).toContain(value);
+    expect(JSON.stringify(result)).not.toContain('deactivatedOn');
+  });
+
+  it.each([true, false])(
+    'preserves registry outcomes without report fields during a CMS outage (hit %s)',
+    async (hit) => {
+      stubByNpi(new Set(['1720034424']));
+      vi.mocked(deactivationReport.read).mockResolvedValue(undefined);
+      const result = await runToolContract(getProviderTool, {
+        npis: hit ? ['1720034424', '1407028269'] : ['1407028269'],
+      });
+      const evidence = {
+        notice: expect.stringContaining('report was unavailable'),
+        notFound: [{ npi: '1407028269' }],
+      };
+      expect(result.structuredContent).toMatchObject(
+        hit
+          ? { ...evidence, errored: [], totalCount: 1 }
+          : { error: { data: { ...evidence, reason: 'none_found' } } },
+      );
+      expect(textOf(result.content)).toContain('report was unavailable');
+      expect(JSON.stringify(result)).not.toMatch(
+        /deactivationReportDate|deactivatedOn|2026-12-14|2026-11-08/,
+      );
+    },
+  );
+
+  it('skips report access for active, invalid, failed and unprocessed NPIs', async () => {
+    stubByNpi(new Set(TEN_VALID_NPIS));
+    const result = await runToolContract(getProviderTool, {
+      npis: [...TEN_VALID_NPIS, '1407028269', '1720034425'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 10,
+      unprocessed: ['1407028269'],
+      invalid: [{ npi: '1720034425' }],
+    });
+    vi.spyOn(NppesService.prototype, 'getByNumber').mockRejectedValue(
+      serviceUnavailable('Registry unavailable'),
+    );
+    expect((await runToolContract(getProviderTool, { npis: '1407028269' })).isError).toBe(true);
+    expect(deactivationReport.read).not.toHaveBeenCalled();
+  });
+
+  it('honors cancellation while waiting for CMS', async () => {
+    stubByNpi(new Set());
+    const controller = new AbortController();
+    vi.mocked(deactivationReport.read).mockImplementation(async (signal) => {
+      controller.abort();
+      signal.throwIfAborted();
+      throw new Error('CMS did not receive the caller signal');
+    });
+    const result = await runToolContract(
+      getProviderTool,
+      { npis: '1407028269' },
+      { context: { signal: controller.signal } },
+    );
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(textOf(result.content)).toMatch(/aborted/i);
+  });
+
+  it.each([13_000, 14_000])(
+    'keeps a registry success after two retries (%i ms per attempt)',
+    async (delayMs) => {
+      vi.useFakeTimers();
+      let attempts = 0;
+      vi.stubGlobal(
+        'fetch',
+        (_url: string, { signal }: RequestInit) =>
+          new Promise<Response>((resolve, reject) => {
+            const timer = setTimeout(() => {
+              attempts++;
+              resolve(
+                attempts < 3
+                  ? new Response(null, { status: 503 })
+                  : Response.json({ result_count: 1, results: [recordFor('1720034408')] }),
+              );
+            }, delayMs);
+            signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(signal.reason);
+              },
+              { once: true },
+            );
+          }),
+      );
+      const pending = runToolContract(getProviderTool, { npis: '1720034408' });
+      await vi.advanceTimersByTimeAsync(45_000);
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({
+        found: [{ npi: '1720034408' }],
+        totalCount: 1,
+      });
+      expect(textOf(result.content)).toContain('1720034408');
+      expect(attempts).toBe(3);
+      expect(deactivationReport.read).not.toHaveBeenCalled();
+    },
+  );
+
+  it('bounds registry retries across a full batch and preserves the timeout', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_url: string, { signal }: RequestInit) =>
+          new Promise<Response>((_, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason));
+          }),
+      ),
+    );
+    const result = runToolContract(getProviderTool, { npis: TEN_VALID_NPIS });
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect((await result).structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.Timeout,
+        message: expect.stringContaining('failed after 4 attempts'),
+      },
+    });
+    expect(deactivationReport.read).not.toHaveBeenCalled();
+  });
+
   it('characterizes confirmed misses separately from operational failures', async () => {
     vi.spyOn(NppesService.prototype, 'getByNumber').mockImplementation(async (npi) => {
       if (npi === '1720034424') return null;
@@ -580,6 +781,48 @@ describe('getProviderTool', () => {
       'United States',
     ]) {
       expect(text).toContain(expected);
+    }
+  });
+
+  it('retains secondary locations without a purpose and organization mailing data', async () => {
+    stubRaw({
+      '1720034424': {
+        ...recordFor('1720034424'),
+        practiceLocations: [{ address_1: '600 SATELLITE WAY' }],
+      },
+      '1234567893': {
+        number: '1234567893',
+        enumeration_type: 'NPI-2',
+        basic: { organization_name: 'TEST CLINIC', status: 'A' },
+        practiceLocations: [{ ...MAILING, address_1: 'PO BOX 100' }],
+      },
+    });
+    const result = await runToolContract(getProviderTool, { npis: ['1720034424', '1234567893'] });
+    expect(result.structuredContent).toMatchObject({
+      found: [
+        { practiceLocations: [{ line1: '600 SATELLITE WAY' }] },
+        { practiceLocations: [{ purpose: 'MAILING', line1: 'PO BOX 100' }] },
+      ],
+    });
+    for (const value of ['600 SATELLITE WAY', 'PO BOX 100'])
+      expect(textOf(result.content)).toContain(value);
+  });
+
+  it('withholds an explicit secondary mailing address for an individual', async () => {
+    stubRaw({
+      '1720034424': {
+        ...recordFor('1720034424'),
+        practiceLocations: [{ ...MAILING, address_purpose: ' mailing ' }, LOCATION],
+      },
+    });
+    const result = await runToolContract(getProviderTool, { npis: '1720034424' });
+    expect(result.structuredContent).toMatchObject({
+      found: [{ practiceLocations: [{ line1: '500 CLINIC AVE' }] }],
+    });
+    expect(textOf(result.content)).toContain('500 CLINIC AVE');
+    for (const value of ['PRIVATE HOME LANE', '206-555-0101', '981010000']) {
+      expect(JSON.stringify(result.structuredContent)).not.toContain(value);
+      expect(textOf(result.content)).not.toContain(value);
     }
   });
 

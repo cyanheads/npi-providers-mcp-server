@@ -98,6 +98,16 @@ async function readResourceError(uri: string): Promise<{
 }
 
 describe('providerResource', () => {
+  it('keeps a reported deactivation registry-only (#60)', async () => {
+    stub([]);
+    expect(await readResourceError('npi://provider/1407028269')).toMatchObject({
+      data: {
+        reason: 'no_record',
+        recovery: { hint: expect.stringMatching(/npi_search_providers.*npi_get_provider/) },
+      },
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
   it('returns the decoded record for a known NPI', async () => {
     stub([
       {
