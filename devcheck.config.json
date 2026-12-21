@@ -12,7 +12,7 @@
     "ignorePatterns": []
   },
   "outdated": {
-    "allowlist": ["vitest", "@vitest/coverage-istanbul"]
+    "allowlist": ["fast-check"]
   },
   "lint": {},
   "packaging": {
