@@ -2,9 +2,9 @@
 
 **Server:** npi-providers-mcp-server
 **Version:** 0.5.2
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -15,13 +15,13 @@
 
 US healthcare provider directory over the live, **keyless** NPPES NPI Registry API (v2.1), plus a **bundled NUCC Healthcare Provider Taxonomy** code set (883 codes, v26.1) for offline specialty resolution. Three tools, two resources, no prompts:
 
-- `npi_search_providers` — search by name, organization, an organization's authorized official, location, provider type, and specialty; plain-language specialties resolve through the bundled taxonomy before searching, and a NUCC code or display name in `taxonomy_description` decodes to the text the registry searches on.
-- `npi_get_provider` — accepts up to 100 raw NPIs, deduplicates and checks every check digit, then decodes ten valid NPIs with partial-success reporting and an explicit `unprocessed` remainder. Only LOCATION address rows are kept for individual providers.
+- `npi_search_providers` — search by name, organization, an organization's authorized official, location, provider type, and specialty; plain-language specialties resolve through the bundled taxonomy before searching, and a NUCC code or display name in `taxonomy_description` decodes to the text the registry searches on. Search can return the matching practice address and all reported taxonomies directly from the same page.
+- `npi_get_provider` — accepts up to 100 raw NPIs, deduplicates and checks every check digit, then decodes ten valid NPIs with partial-success reporting and an explicit `unprocessed` remainder. Individuals retain only LOCATION rows in addresses and all secondary practiceLocations except those marked MAILING. Organizations retain both lists in full. Confirmed registry misses are checked against the CMS monthly report. Keep dated deactivations in `notFound` and leave other misses unresolved.
 - `npi_lookup_taxonomy` — offline NUCC resolver: `resolve` / `get` / `browse`.
-- `npi://provider/{npi}` and `npi://taxonomy/{code}` — read-only resource twins of the get/lookup tools.
+- `npi://provider/{npi}` and `npi://taxonomy/{code}` — read-only records. The provider resource uses only the registry and returns `no_record` on a miss.
 - `skill://npi-providers-guide/SKILL.md` — published guide for specialty cohorts and directory completeness, delivered from root `skills/`.
 
-Two services: `nppes` (live HTTP, detects the registry's HTTP-200-with-`Errors[]` validation envelope and maps it to typed contract reasons; a structurally malformed body is retried, then surfaces as `ServiceUnavailable`) and `taxonomy` (in-memory NUCC index loaded at startup). No API key — `MCP_AUTH_MODE=none`, no `auth` scopes; all tools are read-only over public professional-practice data.
+The server uses `nppes` (live HTTP, detects the registry's HTTP-200-with-`Errors[]` validation envelope and maps it to typed contract reasons; a structurally malformed body is retried, then surfaces as `ServiceUnavailable`) and `taxonomy` (in-memory NUCC index loaded at startup). Only the provider tool downloads the public monthly report from `download.cms.gov`, caching a validated snapshot in memory for 24 hours. No API key — `MCP_AUTH_MODE=none`, no `auth` scopes; all tools are read-only over public professional-practice data.
 
 ---
 
@@ -101,9 +101,9 @@ export function getServerConfig() {
 }
 ```
 
-All server variables are optional with defaults. `setup()` parses configuration after dotenv loading and constructs tool definitions with `clampLimits`, so advertised schemas match the operator's setting. `NPI_CLAMP_LIMITS=false` restores strict upper bounds; true clamps search/taxonomy limits and preserves a provider batch's unprocessed remainder. `parseEnvConfig` maps schema paths to variable names and raises a clean startup error before serving when a value is invalid.
+All server variables are optional with defaults. `setup()` parses configuration after dotenv loading and constructs tool definitions with `clampLimits`, so advertised schemas match the operator's setting. `NPI_CLAMP_LIMITS=false` restores strict upper bounds; true clamps search/taxonomy limits and preserves a provider batch's unprocessed remainder. `parseEnvConfig` maps schema paths to variable names and raises a clean startup error when called in `setup()`. A module-scope call exits with the raw stack on invalid input.
 
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off` and rejects anything else, so `=false` actually disables.
+For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off/y/n/enabled/disabled` and rejects anything else, so `=false` actually disables.
 
 ### Server identity and instructions
 
@@ -146,7 +146,7 @@ Handlers receive a unified `ctx` object. Key properties:
 | `ctx.requestId` | Request ID — the one every log record of the call carries and its error envelope returns as `data.requestId`. |
 | `ctx.tenantId` | Tenant ID from JWT; `'default'` for stdio or HTTP with auth off. |
 
-This server is stateless: no `ctx.state` (the NUCC index is a global in-memory load, not tenant KV) and no `ctx.requestInput` / `ctx.inputs` call sites.
+This server is stateless. The NUCC index and CMS report cache hold public reference data shared across requests. There are no `ctx.state`, `ctx.requestInput` or `ctx.inputs` call sites.
 
 ---
 
@@ -154,7 +154,7 @@ This server is stateless: no `ctx.state` (the NUCC index is a global in-memory l
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. `npi_search_providers`'s `invalid_search_field` and `unmatched_taxonomy_description` are the two such entries here; the NPPES service raises them from its `Errors[]`-on-200 mapping. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches `data.retryable` unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. `npi_search_providers`'s `invalid_search_field` and `unmatched_taxonomy_description` are the two such entries here; the NPPES service raises them from its `Errors[]`-on-200 mapping. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -186,7 +186,7 @@ throw new Error('Item not found');           // → NotFound
 throw new Error('Invalid query format');     // → ValidationError
 
 // McpError — when no factory exists for the code
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 throw new McpError(JsonRpcErrorCode.InitializationFailed, 'Connection failed', { pool: 'primary' });
 ```
 
@@ -203,6 +203,8 @@ src/
     server-config.ts                         # NPPES upstream settings and NPI_CLAMP_LIMITS
   services/
     nppes/
+      deactivation-report.ts                  # CMS report download and shared cache
+      deactivation-workbook.ts                # Extract dated NPI rows from the CMS workbook
       nppes-service.ts                        # NPPES API v2.1 client — query build, Errors[]-on-200 detection, normalization
       other-name-match.ts                     # Whether a search row matched through an other (former/DBA) name
       taxonomy-match.ts                       # Whether a search row matched its taxonomy_description filter through a taxonomy
@@ -216,6 +218,7 @@ src/
     npi-check-digit.ts                        # NPI check digit (Luhn over 80840 + NPI) — shared by the NPI tool and resource
     search-window.ts                          # 1200-match window: next page, postal_code continuation (exact value + prefixes)
     heading-text.ts                           # ATX heading text: line breaks collapsed, then Markdown-escaped
+    provider-taxonomy.ts                      # Taxonomy schema and Markdown for full entries in search and lookup
     tools/definitions/
       search-providers.tool.ts                # npi_search_providers
       get-provider.tool.ts                    # npi_get_provider
@@ -313,7 +316,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc (`docs/tree.md`) |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -327,7 +330,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
 | `bun run release:github` | Create the GitHub release from the current tag |
 
-**Vitest hold.** `vitest` and `@vitest/coverage-istanbul` are pinned at `5.1.0` and allowlisted in `devcheck.config.json`'s `outdated` block. Vitest 5.1.1's `forks`-pool watchdog calls `child.channel.unref()`, which Bun's `ChildProcess` does not implement ([oven-sh/bun#33593](https://github.com/oven-sh/bun/issues/33593)), so under `bun run test` every worker fails to start and no test runs. Lift the pin, and drop both allowlist entries, once a Bun release implements it.
+**fast-check hold.** Keep `fast-check` on the latest 4.x release while `@cyanheads/mcp-ts-core` requires `^4.9.0` as a peer. Remove the `devcheck.config.json` allowlist entry once the framework accepts 5.x.
 
 **CI is one file.** `.github/workflows/codeql.yml` (scaffolded) is the only GitHub Actions workflow: CodeQL is GitHub-owned end to end, and the file runs only while the repo's CodeQL *default setup* is turned off. Verification — `devcheck`, tests, the release gates — runs locally; don't add a workflow that re-runs it.
 
@@ -335,11 +338,11 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`bun run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips four classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package is runtime code and stays); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; and build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources. A server using DataCanvas therefore ships a portable bundle without the DuckDB native — `@duckdb/node-api` is an optional peer loaded lazily, so canvas tools report an actionable install hint and every other tool works normally. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
+`bun run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package is runtime code and stays); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources; and dependency test suites — a `test/`, `tests/`, or `__tests__/` directory at a package's root, and `*.test.*` and `*.spec.*` scripts anywhere (a `tests/` deeper in a package can be runtime code and stays). A server using DataCanvas therefore ships a portable bundle without the DuckDB native — `@duckdb/node-api` is an optional peer loaded lazily, so canvas tools report an actionable install hint and every other tool works normally. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges** (Claude Desktop `.mcpb`, Cursor, VS Code) and the `base64` / `encodeURIComponent` config-generation commands are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
 
 ---
 
@@ -381,7 +384,7 @@ security: false                            # optional — true ONLY for a source
 ```ts
 // Framework — z is re-exported, no separate zod import needed
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 
 // Server's own code — via path alias
 import { getMyService } from '@/services/my-domain/my-service.js';
@@ -396,7 +399,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 - [ ] Pagination honesty — output discloses page-size-not-total and the 1200-match reachable ceiling; never fabricate a grand total
 - [ ] Specialty resolution echoes the matched taxonomy (code + description) back to the caller
 - [ ] Taxonomy code format `^\d{3}[A-Z0-9]{6}X$`; NPI format `^\d{10}$` — validated in schema before any API call; the NPI check digit is verified in the `npi_get_provider` / `npi://provider/{npi}` handlers (never the service) before any API call
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage

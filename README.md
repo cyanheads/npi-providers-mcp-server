@@ -7,13 +7,13 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.5.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/npi-providers-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/%40cyanheads%2Fnpi-providers-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/npi-providers-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.5.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/npi-providers-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/%40cyanheads%2Fnpi-providers-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/npi-providers-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
 <div align="center">
 
-[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/npi-providers-mcp-server/releases/latest/download/npi-providers-mcp-server.mcpb) [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=npi-providers-mcp-server&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjeWFuaGVhZHMvbnBpLXByb3ZpZGVycy1tY3Atc2VydmVyIl19) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22npi-providers-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fnpi-providers-mcp-server%22%5D%7D)
+[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/npi-providers-mcp-server/releases/latest/download/npi-providers-mcp-server.mcpb) [![Install in Codex](https://img.shields.io/badge/Install_in-Codex-000000?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU%2BT3BlbkFJPC90aXRsZT48cGF0aCBmaWxsPSJ3aGl0ZSIgZD0iTTIyLjI4MTkgOS44MjExYTUuOTg0NyA1Ljk4NDcgMCAwIDAtLjUxNTctNC45MTA4IDYuMDQ2MiA2LjA0NjIgMCAwIDAtNi41MDk4LTIuOUE2LjA2NTEgNi4wNjUxIDAgMCAwIDQuOTgwNyA0LjE4MThhNS45ODQ3IDUuOTg0NyAwIDAgMC0zLjk5NzcgMi45IDYuMDQ2MiA2LjA0NjIgMCAwIDAgLjc0MjcgNy4wOTY2IDUuOTggNS45OCAwIDAgMCAuNTExIDQuOTEwNyA2LjA1MSA2LjA1MSAwIDAgMCA2LjUxNDYgMi45MDAxQTUuOTg0NyA1Ljk4NDcgMCAwIDAgMTMuMjU5OSAyNGE2LjA1NTcgNi4wNTU3IDAgMCAwIDUuNzcxOC00LjIwNTggNS45ODk0IDUuOTg5NCAwIDAgMCAzLjk5NzctMi45MDAxIDYuMDU1NyA2LjA1NTcgMCAwIDAtLjc0NzUtNy4wNzI5em0tOS4wMjIgMTIuNjA4MWE0LjQ3NTUgNC40NzU1IDAgMCAxLTIuODc2NC0xLjA0MDhsLjE0MTktLjA4MDQgNC43NzgzLTIuNzU4MmEuNzk0OC43OTQ4IDAgMCAwIC4zOTI3LS42ODEzdi02LjczNjlsMi4wMiAxLjE2ODZhLjA3MS4wNzEgMCAwIDEgLjAzOC4wNTJ2NS41ODI2YTQuNTA0IDQuNTA0IDAgMCAxLTQuNDk0NSA0LjQ5NDR6bS05LjY2MDctNC4xMjU0YTQuNDcwOCA0LjQ3MDggMCAwIDEtLjUzNDYtMy4wMTM3bC4xNDIuMDg1MiA0Ljc4MyAyLjc1ODJhLjc3MTIuNzcxMiAwIDAgMCAuNzgwNiAwbDUuODQyOC0zLjM2ODV2Mi4zMzI0YS4wODA0LjA4MDQgMCAwIDEtLjAzMzIuMDYxNUw5Ljc0IDE5Ljk1MDJhNC40OTkyIDQuNDk5MiAwIDAgMS02LjE0MDgtMS42NDY0ek0yLjM0MDggNy44OTU2YTQuNDg1IDQuNDg1IDAgMCAxIDIuMzY1NS0xLjk3MjhWMTEuNmEuNzY2NC43NjY0IDAgMCAwIC4zODc5LjY3NjVsNS44MTQ0IDMuMzU0My0yLjAyMDEgMS4xNjg1YS4wNzU3LjA3NTcgMCAwIDEtLjA3MSAwbC00LjgzMDMtMi43ODY1QTQuNTA0IDQuNTA0IDAgMCAxIDIuMzQwOCA3Ljg3MnptMTYuNTk2MyAzLjg1NThMMTMuMTAzOCA4LjM2NCAxNS4xMTkyIDcuMmEuMDc1Ny4wNzU3IDAgMCAxIC4wNzEgMGw0LjgzMDMgMi43OTEzYTQuNDk0NCA0LjQ5NDQgMCAwIDEtLjY3NjUgOC4xMDQydi01LjY3NzJhLjc5Ljc5IDAgMCAwLS40MDctLjY2N3ptMi4wMTA3LTMuMDIzMWwtLjE0Mi0uMDg1Mi00Ljc3MzUtMi43ODE4YS43NzU5Ljc3NTkgMCAwIDAtLjc4NTQgMEw5LjQwOSA5LjIyOTdWNi44OTc0YS4wNjYyLjA2NjIgMCAwIDEgLjAyODQtLjA2MTVsNC44MzAzLTIuNzg2NmE0LjQ5OTIgNC40OTkyIDAgMCAxIDYuNjgwMiA0LjY2ek04LjMwNjUgMTIuODYzbC0yLjAyLTEuMTYzOGEuMDgwNC4wODA0IDAgMCAxLS4wMzgtLjA1NjdWNi4wNzQyYTQuNDk5MiA0LjQ5OTIgMCAwIDEgNy4zNzU3LTMuNDUzN2wtLjE0Mi4wODA1TDguNzA0IDUuNDU5YS43OTQ4Ljc5NDggMCAwIDAtLjM5MjcuNjgxM3ptMS4wOTc2LTIuMzY1NGwyLjYwMi0xLjQ5OTggMi42MDY5IDEuNDk5OHYyLjk5OTRsLTIuNTk3NCAxLjQ5OTctMi42MDY3LTEuNDk5N1oiLz48L3N2Zz4%3D)](https://developers.openai.com/codex/mcp) [![Install in GitHub Copilot](https://img.shields.io/badge/Install_in-GitHub_Copilot-000000?style=for-the-badge&logo=githubcopilot&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22npi-providers-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fnpi-providers-mcp-server%22%5D%7D)
 
 [![Framework](https://img.shields.io/badge/Built%20on-@cyanheads/mcp--ts--core-67E8F9?style=flat-square)](https://www.npmjs.com/package/@cyanheads/mcp-ts-core)
 
@@ -36,14 +36,14 @@ The US healthcare provider directory from the NPI Registry. Search doctors and o
 | Tool | Description |
 |:---|:---|
 | `npi_search_providers` | Search the NPPES registry by name, organization, an organization's authorized official, location, provider type, and specialty. Plain-language specialties resolve through the bundled NUCC taxonomy before searching. |
-| `npi_get_provider` | Fetch the NPPES professional-practice record for up to 10 NPIs — taxonomies, practice addresses, credentials, identifiers, endpoints, and status. Only LOCATION address rows are kept for individual providers. |
+| `npi_get_provider` | Fetch the NPPES professional-practice record for up to 10 NPIs — taxonomies, practice addresses, credentials, identifiers, endpoints, and status. The server withholds individual mailing addresses and checks registry misses against the monthly CMS deactivation report. |
 | `npi_lookup_taxonomy` | Resolve, fetch, or browse the NUCC Healthcare Provider Taxonomy — fully offline. |
 
 ### Resources
 
 | Resource | Description |
 |:---|:---|
-| `npi://provider/{npi}` | A single provider's decoded record by NPI — the resource twin of `npi_get_provider`. |
+| `npi://provider/{npi}` | A single provider's decoded registry record by NPI. |
 | `npi://taxonomy/{code}` | A single NUCC taxonomy entry by code — the resource twin of `npi_lookup_taxonomy` mode `get`. |
 
 All resource data is also reachable via tools; the resources are convenience twins for resource-capable clients.
@@ -54,8 +54,13 @@ The bundled `npi-providers-guide` skill is available at `skill://npi-providers-g
 
 ### `npi_search_providers` <sub>tool</sub>
 
-- Inputs: `name_search` or `first_name` / `last_name` (individuals, or organizations' authorized officials with `name_role: "authorized_official"`, which requires a first or last name), `organization_name` (organizations), `provider_type`, `city` / `state` / `postal_code` (practice addresses only), and a plain-language `specialty` resolved through the bundled NUCC taxonomy, or a `taxonomy_description`: a NUCC code, an exact display name, or the registry's description text (never together with `specialty`). A display name that is itself the start of a NUCC classification or specialization (`Critical Access Hospital`) is sent as written, and an unknown or inactive code is refused before any request. A resolved specialty, code, or display name returns only rows holding a resolved code (a classification code counts its whole classification, including a code newer than the bundled NUCC set whose description is that classification's NUCC text, alone or followed by `, `, and whose first four characters are a resolved code's); text sent as written is never filtered. At least one criterion is required, state alone is rejected, and individual and organization criteria can't be mixed. A trailing `*` needs at least 2 leading characters. `postal_code` takes a 5-digit ZIP, `ddddd-dddd` (sent as 9 digits), or a 2–9 digit prefix ending in `*`; any other 2–4 or 6–8 digit string is matched exactly, and a lettered code matches only some providers recorded with it, so search those by `city`. Positive `limit` (clamped to 200, default 10), `skip` 0–1000. Optional `use_first_name_alias` controls upstream first-name variants; omitted defaults to true for a non-wildcard first name. When supplied for a wildcard/no-first-name search, the option is reported as inapplicable
-- Output: compact rows (`npi`, name, primary taxonomy, primary practice `city` / `state` / `postalCode`, `status`), with `matchedLocation` / `matchedOtherName` / `matchedTaxonomy` naming the practice location, other name, or non-primary taxonomy a row matched through (rendered **Matched specialty**; for a resolved search, the first taxonomy holding a resolved code), and `resolvedTaxonomies` / `appliedTaxonomyDescription` echoing the specialty resolution. A primary taxonomy the registry serves without a description is filled from NUCC and marked `descriptionSource: "nucc"`. Authorized-official searches add `authorizedOfficial` (`name`, `title`) to each row. `appliedFirstNameAlias` reports the effective boolean only for a non-wildcard first name. No true total is reported: a full page names `nextPage`, and the terminal window (`skip` 1000, `limit` 200) returns `continuationPostalCodes`, the `postal_code` values that continue the search: a 2–4 or 6–8 digit prefix lists its exact digits first (matching only a code recorded with exactly those digits), then its ten longer prefixes
+- Search by `name_search` or `first_name` / `last_name` (individuals, or organizations' authorized officials with `name_role: "authorized_official"`, which requires a first or last name), `organization_name` (organizations), `provider_type`, `city` / `state` / `postal_code` (practice addresses only, two-letter state codes in either case), and a plain-language `specialty` resolved through the bundled NUCC taxonomy, or `taxonomy_description` (a NUCC code, an exact display name, or the registry's description text, never together with `specialty`). Latin accents in effective names and cities are stripped, with the searched spelling in `notice`.
+- `taxonomy_description` passes through a display name that starts a NUCC classification or specialization (`Critical Access Hospital`). Unknown and inactive codes fail locally. Resolved searches keep only providers holding a resolved code, with classification codes covering the whole classification. A newer code counts under a classification if it shares a resolved code’s first four characters and its description is the classification text alone or followed by `, `. Free text is unfiltered.
+- Pair a state with another criterion. Keep individual and organization criteria separate. A trailing `*` needs at least two leading characters. `postal_code` takes a five-digit ZIP, `ddddd-dddd` (sent as nine digits), or a 2–9 digit prefix ending in `*`. Bare 2–4 or 6–8 digit values match exactly. Lettered codes can miss providers, so search by `city` instead. `limit` defaults to 10 and clamps to 200, `skip` ranges from 0 to 1000.
+- Compact rows show `npi`, name, `status`, primary taxonomy and primary practice `city` / `state` / `postalCode`. `matchedLocation`, `matchedOtherName` and `matchedTaxonomy` explain secondary matches. **Matched specialty** shows the first qualifying taxonomy when a resolved search matched outside the primary. `resolvedTaxonomies` and `appliedTaxonomyDescription` show what was searched. NUCC fills missing descriptions where possible (`descriptionSource: "nucc"`). Authorized-official searches add `authorizedOfficial` when available.
+- `use_first_name_alias` controls upstream variants. `appliedFirstNameAlias` reports the effective setting (default true) for non-wildcard first names. Otherwise, supplying the option adds a notice.
+- `include: ["address", "taxonomies"]` adds `practiceAddress` for the matching `LOCATION` (primary by default) and all reported `taxonomies` in registry order. A secondary practice without a purpose label can match a location but supplies no `practiceAddress`. Request either field independently. A missing list leaves coverage unknown. `[]` means the registry returned an empty list.
+- The registry gives no true total. A full page names `nextPage`, and the terminal window (`skip` 1000, `limit` 200) returns `continuationPostalCodes`, the `postal_code` values that continue the search. A 2–4 or 6–8 digit prefix lists its exact digits first (matching only a code recorded with exactly those digits), then its ten longer prefixes.
 - Typed error reasons: `no_search_criteria`, `conflicting_specialty`, `mixed_provider_criteria`, `official_name_required`, `unresolved_specialty`, `unmatched_taxonomy_description`, `invalid_search_field`
 
 ---
@@ -63,14 +68,15 @@ The bundled `npi-providers-guide` skill is available at `skill://npi-providers-g
 ### `npi_get_provider` <sub>tool</sub>
 
 - Accepts `npis` (`npi` and `npi_numbers` work as aliases): a single NPI or up to 100 raw entries, each exactly 10 digits. Deduplicates, checks every check digit, then looks up the first 10 distinct valid NPIs; optional `unprocessed` lists the remaining valid NPIs in order. With `NPI_CLAMP_LIMITS=false`, the raw array maximum is 10
-- Partitions the batch into `found` (decoded records: taxonomies with license (a taxonomy description the registry serves blank comes from NUCC, marked `descriptionSource: "nucc"`), practice addresses, credential, identifiers, FHIR/Direct endpoints, status — only LOCATION address rows for individual providers, so their mailing address is withheld), `notFound` (confirmed absence), `errored` (upstream failure — retry these), and `invalid` (failed the check digit, never looked up)
-- Typed error reasons: `invalid_npi_format` (every NPI failed the check digit), `none_found` (every NPI looked up is a confirmed absence); an upstream failure surfaces as that underlying error instead. Error messages and structured error data retain every invalid NPI and any unprocessed remainder
+- `found` holds records with taxonomies, licenses, practice addresses, credentials, identifiers, FHIR/Direct endpoints and status. Individuals retain only LOCATION rows in `addresses` and all secondary `practiceLocations` except those marked MAILING. Organizations retain both lists in full. A reported practice address can also be a residence. NUCC fills blank taxonomy descriptions when possible, marked `descriptionSource: "nucc"`. Retry `errored` lookups. `invalid` NPIs failed the check digit and were never sent.
+- `notFound` lists registry misses. A match in the monthly [CMS report](https://download.cms.gov/nppes/NPI_Files.html) adds `reason: "deactivated"` and `deactivatedOn`. `deactivationReportDate` dates the snapshot. An unmatched NPI has unknown status. A report outage adds a notice.
+- `invalid_npi_format` means all check digits failed. With no records, a registry failure takes precedence. Otherwise a dated match yields success and undated misses alone return `none_found`. Errors retain invalid and unprocessed NPIs in both text and structured data.
 
 ---
 
 ### `npi_lookup_taxonomy` <sub>tool</sub>
 
-- Modes: `resolve` (`query` → matching active codes), `get` (exact `code` → full entry with NUCC's `notes`), `browse` (walk grouping → classification → specialization, filterable by `grouping`, an exact `classification` name, and NUCC `section`; the first page lists the groupings the filters reach with entry counts, plus that grouping's classifications when they reach exactly one). Section describes the taxonomy category, not a provider's NPI entity type; use search's `provider_type` for that. `resolve` / `browse` take positive `limit` (clamped to 50, default 20) and `skip` (0–1000) and disclose `truncated`; wrong-mode arguments are rejected before defaults apply
+- Use `resolve` (`query` → matching active codes, complete display names first unless the leading registry term already matches), `get` (exact `code` → full entry with NUCC's `notes`), `browse` (walk grouping → classification → specialization, filterable by `grouping`, an exact `classification` name, and NUCC `section`; the first page lists the groupings the filters reach with entry counts, plus that grouping's classifications when they reach exactly one). Section describes the taxonomy category, not a provider's NPI entity type; use search's `provider_type` for that. `resolve` / `browse` take positive `limit` (clamped to 50, default 20) and `skip` (0–1000) and disclose `truncated`; wrong-mode arguments are rejected before defaults apply
 - Every entry carries `status` (`active` / `inactive`) and an inactive code's `replacedBy`; `resolve` excludes inactive codes, while `get` and `browse` return them. A resolved entry's `specialization` (or `classification` when absent) is the text `npi_search_providers` sends as the description, except for 21 codes the registry words differently (`363LP0808X` is sent as `Psych/Mental Health`); the code itself is also accepted as `npi_search_providers.taxonomy_description`
 - Definitions and notes contain readable line breaks and list bullets in place of NUCC HTML markup; literal markers and source text remain intact
 - Typed error reasons: `no_match`, `missing_argument`, `wrong_mode_argument`
@@ -79,8 +85,8 @@ The bundled `npi-providers-guide` skill is available at `skill://npi-providers-g
 
 ### `npi://provider/{npi}` <sub>resource</sub>
 
-- Returns the same decoded record as `npi_get_provider`, for one NPI, as `application/json` — only LOCATION address rows are kept for individual providers
-- `npi` must be a well-formed 10-digit NPI; `invalid_npi_format` when it fails the NPI check digit (no registry request), `no_record` when the registry has none (deactivated or never enumerated)
+- Returns the same decoded record as `npi_get_provider`, for one NPI, as `application/json` — individual mailing addresses are withheld
+- `npi` must be 10 digits. A bad check digit returns `invalid_npi_format` before any request. A registry miss returns `no_record`. Use `npi_get_provider` to check for a reported deactivation.
 
 ---
 
@@ -137,7 +143,7 @@ No API key is required. For Docker or a source build, see [Running the server](#
 
 ## Configuration
 
-No required variables — the server runs out of the box against the keyless NPPES registry. All variables below are optional overrides.
+No variables are required. On a confirmed registry miss, `npi_get_provider` downloads the public monthly report from `download.cms.gov` and caches it in memory for 24 hours. This download sends no NPIs and is independent of `NPPES_API_BASE_URL`.
 
 | Variable | Description | Default |
 |:---|:---|:---|
@@ -152,8 +158,15 @@ No required variables — the server runs out of the box against the keyless NPP
 | `LOG_TOOL_FAILURE_PAYLOADS` | Log each failed tool call's arguments and result, redacted by key name and capped at `LOG_TOOL_FAILURE_PAYLOAD_MAX_BYTES` (default `16384`). A secret inside a free-form value is not redacted. | `false` |
 | `STORAGE_PROVIDER_TYPE` | Storage backend. | `in-memory` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry instrumentation](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry) (spans, metrics, completion logs). | `false` |
+| `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
 See [`.env.example`](./.env.example) for the full list of optional overrides.
+
+### Usage reports
+
+Usage reports (telemetry) are **off by default**. Nothing is sent unless you set `MCP_USAGE_REPORTING=true`, and `DO_NOT_TRACK` is respected: any value other than `0`, `false`, `no`, or `off` keeps reports off.
+
+When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/reports` once a day and at shutdown: tool-call counts, failure types, latency, the server and runtime versions, OS, and CPU architecture. It identifies the install only by a keyed hash of a random ID and never includes argument values, results, error messages, environment values, or hostnames. Set `MCP_USAGE_REPORTING_ENDPOINT` to use your own receiver. [Full report format](https://github.com/cyanheads/mcp-ts-core/blob/main/framework-skills/api-telemetry/SKILL.md#usage-reports).
 
 ## Running the server
 
@@ -206,7 +219,7 @@ The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). |
 | `src/mcp-server/resources` | Resource definitions (`*.resource.ts`). |
-| `src/services/nppes` | NPPES NPI Registry API client — query building, `Errors[]`-on-200 detection, normalization. |
+| `src/services/nppes` | NPPES API client, validation, normalization and CMS deactivation report reader. |
 | `src/services/taxonomy` | Bundled NUCC taxonomy service — in-memory index for resolve / get / browse. |
 | `skills/` | Published agent guide, delivered with the package and over MCP. |
 | `tests/` | Unit and integration tests mirroring `src/`. |

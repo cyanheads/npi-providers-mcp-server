@@ -1,6 +1,6 @@
 # npi-providers-mcp-server - Directory Structure
 
-Generated on: 2026-11-25 18:56:44
+Generated on: 2026-12-21 01:33:28
 
 ```text
 npi-providers-mcp-server/
@@ -161,9 +161,12 @@ npi-providers-mcp-server/
 │   │   │       └── search-providers.tool.ts
 │   │   ├── heading-text.ts
 │   │   ├── npi-check-digit.ts
+│   │   ├── provider-taxonomy.ts
 │   │   └── search-window.ts
 │   ├── services/
 │   │   ├── nppes/
+│   │   │   ├── deactivation-report.ts
+│   │   │   ├── deactivation-workbook.ts
 │   │   │   ├── nppes-service.ts
 │   │   │   ├── other-name-match.ts
 │   │   │   ├── taxonomy-match.ts
@@ -201,6 +204,7 @@ npi-providers-mcp-server/
 │   │   └── nucc-taxonomy-csv.test.ts
 │   ├── services/
 │   │   ├── nppes/
+│   │   │   ├── deactivation-report.test.ts
 │   │   │   └── nppes-service.test.ts
 │   │   └── taxonomy/
 │   │       └── taxonomy-service.test.ts
@@ -233,6 +237,7 @@ npi-providers-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
