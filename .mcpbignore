@@ -21,6 +21,9 @@
 /logs/
 /.cache/
 /coverage/
+/.vitest/
+/node_modules/.vitest-cache/
+/.tsbuildinfo*
 /tests/
 /Dockerfile
 /bun.lock
