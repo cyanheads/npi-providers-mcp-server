@@ -1,0 +1,107 @@
+{
+  "enrollments": {
+    "meta": { "success": true },
+    "data": [
+      {
+        "name": "Medicare FFS Public Provider Enrollment Q4 2026",
+        "fileSize": 325955435,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2026-09/b840a66b-6781-4630-9238-d056ecd633ce/PPEF_Enrollment_Extract_2026.09.29.csv"
+      },
+      {
+        "name": "Medicare Fee-For-Service Public Provider Enrollment Data Dictionary (Current)",
+        "fileSize": 238540,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2026-07/PPEF_Data_Dictionary.pdf"
+      }
+    ],
+    "links": {
+      "self": {
+        "href": "https://data.cms.gov/data-api/v1/dataset-resources/2457ea29-fc82-48b0-86ec-3b0755de7515"
+      }
+    }
+  },
+  "orderRefer": {
+    "meta": { "success": true },
+    "data": [
+      {
+        "name": "Order and Referring Dec 22, 2026",
+        "fileSize": 74531842,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2026-12/e6d899e2-52f9-4e6a-8882-b014f1e10a4c/OrderReferring_20261221.csv"
+      },
+      {
+        "name": "Order and Referring Data Dictionary",
+        "fileSize": 88030,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2024-06/3b2e6dad-f545-464a-8769-6628377812c7/Order_and_Referring_Data-Dictionary.pdf"
+      }
+    ],
+    "links": {
+      "self": {
+        "href": "https://data.cms.gov/data-api/v1/dataset-resources/c99b5865-1119-4436-bb80-c5af2773ea1f"
+      }
+    }
+  },
+  "optOuts": {
+    "meta": { "success": true },
+    "data": [
+      {
+        "name": "Opt Out Affidavits Oct 2026",
+        "fileSize": 8982544,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2026-12/896ed3c0-35f1-40b7-a331-5b0b95e4496d/Opt_Out_List_October2026_v2.csv"
+      },
+      {
+        "name": "Opt Out Affidavits Data Dictionary",
+        "fileSize": 169755,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2026-10/6bdd3ec0-0eb3-48dc-a7be-89a64144798f/Opt_Out_List_Data_Dictionary_2026.10.23.pdf"
+      }
+    ],
+    "links": {
+      "self": {
+        "href": "https://data.cms.gov/data-api/v1/dataset-resources/9887a515-7552-4693-bf58-735c77af46d7"
+      }
+    }
+  },
+  "revocations": {
+    "meta": { "success": true },
+    "data": [
+      {
+        "name": "Revoked Medicare Providers and Suppliers Q3 2026",
+        "fileSize": 1551069,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2026-10/0ee8db18-c7de-4fd8-8401-31cd61f821b1/Revocation_Extract_2026.10.21.csv"
+      },
+      {
+        "name": "Revoked Medicare Providers and Suppliers Data Dictionary",
+        "fileSize": 85325,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2026-02/24f3ae9f-98ec-45a1-97af-ad6d0a72fc47/Revoked%20Medicare%20Provider%20and%20Supplier%20Data%20Dictionary.pdf"
+      }
+    ],
+    "links": {
+      "self": {
+        "href": "https://data.cms.gov/data-api/v1/dataset-resources/a6496a7d-4e19-479a-a9ad-d4c0a49e07c3"
+      }
+    }
+  },
+  "reassignments": {
+    "meta": { "success": true },
+    "data": [
+      {
+        "name": "Revalidation Clinic Group Practice Reassignment Dec 2026",
+        "fileSize": 708040727,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2026-11/a3091177-d2e4-408b-a4e1-1d88e27ec2a7/revalidation_clinic_group_practice_reassignment_pa_xref.csv"
+      },
+      {
+        "name": "Revalidation Clinic Group Practice Reassignment Data Dictionary",
+        "fileSize": 74866,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2021-10/Revalidation%20Clinic%20Group%20Practice%20Reassignment%20DD.pdf"
+      },
+      {
+        "name": "Additional Information on Revalidation",
+        "fileSize": 44411,
+        "downloadURL": "https://data.cms.gov/sites/default/files/2020-08/Revalidation_Due_Date_Methodology.pdf"
+      }
+    ],
+    "links": {
+      "self": {
+        "href": "https://data.cms.gov/data-api/v1/dataset-resources/e1f1fa9a-d6b4-417e-948a-c72dead8a41c"
+      }
+    }
+  }
+}

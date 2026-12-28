@@ -1,0 +1,72 @@
+[
+  {
+    "NPI": "1003071598",
+    "LAST_NAME": "MUNTEAN",
+    "FIRST_NAME": "REBECCA",
+    "PARTB": "Y",
+    "DME": "Y",
+    "HHA": "Y",
+    "PMD": "Y",
+    "HOSPICE": "Y"
+  },
+  {
+    "NPI": "1124482716",
+    "LAST_NAME": "PRADHAN",
+    "FIRST_NAME": "RAKSHA",
+    "PARTB": "Y",
+    "DME": "Y",
+    "HHA": "Y",
+    "PMD": "Y",
+    "HOSPICE": "Y"
+  },
+  {
+    "NPI": "1679565014",
+    "LAST_NAME": "LEE",
+    "FIRST_NAME": "CATHERINE",
+    "PARTB": "Y",
+    "DME": "Y",
+    "HHA": "Y",
+    "PMD": "Y",
+    "HOSPICE": "Y"
+  },
+  {
+    "NPI": "1780754671",
+    "LAST_NAME": "KENNEY",
+    "FIRST_NAME": "HOWARD",
+    "PARTB": "Y",
+    "DME": "Y",
+    "HHA": "Y",
+    "PMD": "Y",
+    "HOSPICE": "Y"
+  },
+  {
+    "NPI": "1912261025",
+    "LAST_NAME": "AJAZ",
+    "FIRST_NAME": "USMAN",
+    "PARTB": "Y",
+    "DME": "Y",
+    "HHA": "Y",
+    "PMD": "Y",
+    "HOSPICE": "Y"
+  },
+  {
+    "NPI": "1336106301",
+    "LAST_NAME": "JURIGE",
+    "FIRST_NAME": "JOHN",
+    "PARTB": "Y",
+    "DME": "Y",
+    "HHA": "Y",
+    "PMD": "Y",
+    "HOSPICE": "Y"
+  },
+  {
+    "NPI": "1417051921",
+    "LAST_NAME": "A BELLE",
+    "FIRST_NAME": "N",
+    "PARTB": "N",
+    "DME": "Y",
+    "HHA": "N",
+    "PMD": "Y",
+    "HOSPICE": "N"
+  }
+]

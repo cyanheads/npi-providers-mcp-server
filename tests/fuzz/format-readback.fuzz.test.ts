@@ -11,7 +11,7 @@
 
 import type { z } from '@cyanheads/mcp-ts-core';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getProviderTool } from '@/mcp-server/tools/definitions/get-provider.tool.js';
 import { lookupTaxonomyTool } from '@/mcp-server/tools/definitions/lookup-taxonomy.tool.js';
@@ -40,6 +40,7 @@ type GetOutput = z.infer<typeof getProviderTool.output>;
 type SearchOutput = z.infer<typeof searchProvidersTool.output>;
 type LookupOutput = z.infer<typeof lookupTaxonomyTool.output>;
 type Resolved = { code: string; description: string }[] | undefined;
+type SearchCmsReleases = { enrollments?: string; reassignments?: string } | undefined;
 
 /** Joins a tool's content blocks the way the tests read them. */
 function textOf(blocks: readonly { type: string; text?: string }[]): string {
@@ -52,6 +53,9 @@ const renderLookup = (output: LookupOutput) => textOf(lookupTaxonomyTool.format!
 const renderResolved = (taxes: Resolved) =>
   searchProvidersTool.enrichmentTrailer!.resolvedTaxonomies!.render!(taxes);
 const resolvedSchema = searchProvidersTool.enrichment!.resolvedTaxonomies as z.ZodType;
+const renderSearchCmsReleases = (releases: SearchCmsReleases) =>
+  searchProvidersTool.enrichmentTrailer!.cmsReleases!.render!(releases);
+const searchCmsReleasesSchema = searchProvidersTool.enrichment!.cmsReleases as z.ZodType;
 
 /**
  * Text pieces that parse as Markdown alone or beside authored text. Entities come whole
@@ -127,15 +131,15 @@ function fill<T>(schema: z.ZodType, template: T, values: readonly string[]): T {
  * Fills every string slot of `template` with generated text and asserts the render
  * reads back. Returns the number of runs, so the caller can assert the property ran.
  */
-function assertReadBack<T>(
+async function assertReadBack<T>(
   schema: z.ZodType,
   template: T,
   render: (value: T) => string,
   seed: number,
-): number {
+): Promise<number> {
   const slots = slotCount(schema, template);
   let runs = 0;
-  fc.assert(
+  await fc.assert(
     fc.property(fc.array(slotValue, { minLength: slots, maxLength: slots }), (values) => {
       runs++;
       expect(readBackMismatch(schema, fill(schema, template, values), render)).toBeUndefined();
@@ -250,6 +254,35 @@ const GET_OUTPUT: GetOutput = {
         { endpoint: S, addressType: S },
         { endpoint: S },
       ],
+      medicare: {
+        enrollments: [
+          { state: S, type: S, canBill: true },
+          { state: S, canBill: false },
+          { type: S },
+        ],
+        orderRefer: {
+          partB: true,
+          dme: false,
+          homeHealth: true,
+          powerMobility: false,
+          hospice: true,
+        },
+        optOuts: [
+          {
+            state: S,
+            specialty: S,
+            effectiveDate: S,
+            endDate: S,
+            eligibleToOrderRefer: true,
+            lastUpdated: S,
+          },
+          { state: S, effectiveDate: S, eligibleToOrderRefer: false },
+        ],
+        revocations: [
+          { state: S, type: S, reason: S, effectiveDate: S, barEndDate: S },
+          { state: S, reason: S },
+        ],
+      },
     },
     {
       npi: S,
@@ -262,8 +295,54 @@ const GET_OUTPUT: GetOutput = {
       identifiers: [],
       otherNames: [],
       endpoints: [],
+      medicare: {
+        enrollments: [],
+        orderRefer: null,
+        optOuts: [],
+        revocations: [],
+      },
+    },
+    {
+      npi: S,
+      type: 'individual',
+      status: 'active',
+      name: S,
+      taxonomies: [],
+      addresses: [],
+      practiceLocations: [],
+      identifiers: [],
+      otherNames: [],
+      endpoints: [],
+      medicare: {
+        enrollments: [{ state: S }],
+      },
+      groups: [
+        { npi: S, name: S, state: S, reassignments: 42 },
+        { name: S, state: S, reassignments: 1 },
+        { name: S },
+      ],
+    },
+    {
+      npi: S,
+      type: 'individual',
+      status: 'active',
+      name: S,
+      taxonomies: [],
+      addresses: [],
+      practiceLocations: [],
+      identifiers: [],
+      otherNames: [],
+      endpoints: [],
+      groups: [],
     },
   ],
+  cmsReleases: {
+    enrollments: S,
+    orderRefer: S,
+    optOuts: S,
+    revocations: S,
+    reassignments: S,
+  },
   notFound: [{ npi: S, reason: S }],
   errored: [{ npi: S, reason: S }],
   invalid: [{ npi: S, reason: S }],
@@ -306,6 +385,13 @@ const SEARCH_OUTPUT: SearchOutput = {
       matchedOtherName: { name: S },
       status: 'deactivated',
     },
+    {
+      npi: S,
+      type: 'individual',
+      name: S,
+      specialty: S,
+      state: S,
+    },
   ],
 };
 
@@ -346,33 +432,42 @@ const LOOKUP_OUTPUTS: Record<string, LookupOutput> = {
 };
 
 describe('format() Markdown read-back properties (#55)', () => {
-  it('npi_get_provider reads back every string slot of a full record and each partition', () => {
+  it('npi_get_provider reads back every string slot of a full record and each partition', async () => {
     expect(slotCount(getProviderTool.output, GET_OUTPUT)).toBeGreaterThan(100);
-    expect(assertReadBack(getProviderTool.output, GET_OUTPUT, renderGet, 0x4e504947)).toBe(RUNS);
+    expect(await assertReadBack(getProviderTool.output, GET_OUTPUT, renderGet, 0x4e504947)).toBe(
+      RUNS,
+    );
   });
 
-  it('npi_search_providers reads back every string slot of its provider rows', () => {
+  it('npi_search_providers reads back every string slot of its provider rows', async () => {
     expect(
-      assertReadBack(searchProvidersTool.output, SEARCH_OUTPUT, renderSearch, 0x4e505352),
+      await assertReadBack(searchProvidersTool.output, SEARCH_OUTPUT, renderSearch, 0x4e505352),
     ).toBe(RUNS);
   });
 
   it.each(Object.entries(LOOKUP_OUTPUTS))(
     'npi_lookup_taxonomy reads back every string slot of a %s layout',
-    (_, template) => {
-      expect(assertReadBack(lookupTaxonomyTool.output, template, renderLookup, 0x4e50544c)).toBe(
-        RUNS,
-      );
+    async (_, template) => {
+      expect(
+        await assertReadBack(lookupTaxonomyTool.output, template, renderLookup, 0x4e50544c),
+      ).toBe(RUNS);
     },
   );
 
-  it('the resolvedTaxonomies trailer reads back every resolved description and code', () => {
+  it('the resolvedTaxonomies trailer reads back every resolved description and code', async () => {
     const template: Resolved = [
       { code: S, description: S },
       { code: S, description: S },
       { code: S, description: S },
     ];
-    expect(assertReadBack(resolvedSchema, template, renderResolved, 0x4e505254)).toBe(RUNS);
+    expect(await assertReadBack(resolvedSchema, template, renderResolved, 0x4e505254)).toBe(RUNS);
+  });
+
+  it('the searchProvidersTool cmsReleases trailer reads back enrollment and reassignment labels', async () => {
+    const template: SearchCmsReleases = { enrollments: S, reassignments: S };
+    expect(
+      await assertReadBack(searchCmsReleasesSchema, template, renderSearchCmsReleases, 0x4e504352),
+    ).toBe(RUNS);
   });
 });
 

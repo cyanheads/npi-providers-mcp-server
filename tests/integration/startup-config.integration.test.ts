@@ -106,7 +106,7 @@ describe.each(['node', 'bun'])('%s startup configuration', (runtime) => {
     const getProvider = z
       .object({ properties: z.record(z.string(), z.unknown()), required: z.array(z.string()) })
       .parse(schemas.get('npi_get_provider'));
-    expect(Object.keys(getProvider.properties)).toEqual(['npis']);
+    expect(Object.keys(getProvider.properties)).toEqual(['npis', 'include']);
     expect(getProvider.required).toEqual(['npis']);
     expect(schemas.get('npi_lookup_taxonomy')).toMatchObject({ type: 'object' });
     expect(schemas.get('npi_lookup_taxonomy')).not.toHaveProperty('oneOf');

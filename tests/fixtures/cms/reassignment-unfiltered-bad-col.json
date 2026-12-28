@@ -1,0 +1,53 @@
+[
+  {
+    "Group PAC ID": "7719979509",
+    "Group Enrollment ID": "O20040401000372",
+    "Group Legal Business Name": "Community Medicine Associates",
+    "Group State Code": "TX",
+    "Group Due Date": "08/31/2026",
+    "Group Reassignments and Physician Assistants": "1242",
+    "Record Type": "Reassignment",
+    "Individual Enrollment ID": "I20151120000080",
+    "Individual NPI": "1801267497",
+    "Individual First Name": "Erica",
+    "Individual Last Name": "Propp",
+    "Individual State Code": "TX",
+    "Individual Specialty Description": "Nurse Practitioner",
+    "Individual Due Date": "TBD",
+    "Individual Total Employer Associations": "1"
+  },
+  {
+    "Group PAC ID": "7719979509",
+    "Group Enrollment ID": "O20040401000372",
+    "Group Legal Business Name": "Community Medicine Associates",
+    "Group State Code": "TX",
+    "Group Due Date": "08/31/2026",
+    "Group Reassignments and Physician Assistants": "1242",
+    "Record Type": "Reassignment",
+    "Individual Enrollment ID": "I20210721002967",
+    "Individual NPI": "1073006375",
+    "Individual First Name": "Grzegorz",
+    "Individual Last Name": "Puchala",
+    "Individual State Code": "TX",
+    "Individual Specialty Description": "Internal Medicine",
+    "Individual Due Date": "TBD",
+    "Individual Total Employer Associations": "3"
+  },
+  {
+    "Group PAC ID": "7719979509",
+    "Group Enrollment ID": "O20040401000372",
+    "Group Legal Business Name": "Community Medicine Associates",
+    "Group State Code": "TX",
+    "Group Due Date": "08/31/2026",
+    "Group Reassignments and Physician Assistants": "1242",
+    "Record Type": "Physician Assistant",
+    "Individual Enrollment ID": "I20050412001049",
+    "Individual NPI": "1144289117",
+    "Individual First Name": "Curtiss",
+    "Individual Last Name": "Puckett",
+    "Individual State Code": "TX",
+    "Individual Specialty Description": "Physician Assistant",
+    "Individual Due Date": "TBD",
+    "Individual Total Employer Associations": "1"
+  }
+]

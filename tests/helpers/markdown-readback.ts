@@ -111,6 +111,9 @@ export function mapStringSlots<T>(schema: z.ZodType, value: T, map: (text: strin
 function walk(schema: z.ZodType, value: unknown, map: (text: string) => string): unknown {
   if (value === undefined) return value;
   if (schema instanceof z.ZodOptional) return walk(schema.unwrap() as z.ZodType, value, map);
+  if (schema instanceof z.ZodNullable) {
+    return value === null ? null : walk(schema.unwrap() as z.ZodType, value, map);
+  }
   if (schema instanceof z.ZodString) return map(value as string);
   if (schema instanceof z.ZodArray) {
     return (value as unknown[]).map((item) => walk(schema.element as z.ZodType, item, map));
@@ -136,11 +139,11 @@ const SENTINEL = /zqs(\d+)z/g;
 
 /**
  * The text a slot reads back as: in an ATX heading, its line breaks collapsed to one
- * space (a heading ends at a break); elsewhere CR and CRLF read as LF, since every
- * CommonMark parse normalizes line endings.
+ * space (a heading ends at a break); elsewhere verbatim (`escapeMarkdownInline` encodes
+ * `\r` as `&#13;`, so CR and CRLF round-trip through CommonMark).
  */
 function slotText(text: string, heading: boolean): string {
-  return heading ? text.replace(/[\r\n]+/g, ' ') : text.replace(/\r\n?/g, '\n');
+  return heading ? text.replace(/[\r\n]+/g, ' ') : text;
 }
 
 /**

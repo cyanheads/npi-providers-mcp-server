@@ -5,14 +5,18 @@
  * @module tests/mcp-server/tools/search-providers.tool.test
  */
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createSearchProvidersTool,
   searchProvidersTool,
 } from '@/mcp-server/tools/definitions/search-providers.tool.js';
+import { initCmsDataService } from '@/services/cms/cms-data-service.js';
+import { CMS_DATASET_IDS } from '@/services/cms/types.js';
 import { initNppesService } from '@/services/nppes/nppes-service.js';
 import { getTaxonomyService, initTaxonomyService } from '@/services/taxonomy/taxonomy-service.js';
 
@@ -1130,11 +1134,14 @@ function pageStub(results: unknown[]): ReturnType<typeof vi.fn> {
 }
 
 interface SearchSurface {
+  appliedFirstNameAlias?: boolean;
+  cmsReleases?: { enrollments?: string; reassignments?: string };
   continuationPostalCodes?: string[];
   nextPage?: { skip: number; limit: number };
   notice?: string;
   providers: Record<string, unknown>[];
   shown?: number;
+  totalCount?: number;
   truncated?: boolean;
 }
 
@@ -3810,5 +3817,398 @@ describe('searchProvidersTool specialty: short tokens, qualified therapy, dotted
     expect(echo.appliedTaxonomyDescription).toBe(description);
     expect(echo.resolvedTaxonomies?.[0]).toEqual({ code, description });
     expect(text).toContain(`**Resolved specialty →** ${description} (${code})`);
+  });
+});
+
+// ── #64 & #66: name_search schema description and organization_name hint ─────
+
+describe('searchProvidersTool name_search description (#64) and organization_name recovery (#66)', () => {
+  it('advertises both single-token surname and multi-token first/last rules in name_search description (#64)', async () => {
+    const desc = searchProvidersTool.input.shape.name_search.description ?? '';
+    expect(desc).toMatch(/single token.*last_name/i);
+    expect(desc).toMatch(/first token.*first_name/i);
+    expect(desc).toMatch(/last token.*last_name/i);
+    expect(desc).toContain('authorized_official');
+    expect(desc).toContain('Latin accents');
+
+    const singleStub = pageStub([]);
+    const single = await contract({ name_search: 'Smith', use_first_name_alias: true, limit: 1 });
+    expect(sentQuery(singleStub)).toMatchObject({ last_name: 'Smith' });
+    expect(sentQuery(singleStub)).not.toHaveProperty('first_name');
+    expect(single.structured.notice).toContain(
+      'use_first_name_alias is inapplicable because no first_name was resolved.',
+    );
+    expect(single.structured).not.toHaveProperty('appliedFirstNameAlias');
+
+    const multiStub = pageStub([]);
+    const multi = await contract({
+      name_search: 'Bob Smith',
+      use_first_name_alias: true,
+      limit: 1,
+    });
+    expect(sentQuery(multiStub)).toMatchObject({ first_name: 'Bob', last_name: 'Smith' });
+    expect(multi.structured.appliedFirstNameAlias).toBe(true);
+  });
+
+  it.each([
+    [
+      { name_search: 'Mayo Clinic', provider_type: 'organization' as const },
+      'send the name as organization_name instead of name_search to search organizations',
+      'or drop provider_type "organization" to search individuals.',
+    ],
+    [
+      {
+        name_search: 'Mayo Clinic',
+        name_role: 'provider' as const,
+        provider_type: 'organization' as const,
+      },
+      'send the name as organization_name instead of name_search to search organizations',
+      'or drop provider_type "organization" to search individuals.',
+    ],
+    [
+      { name_search: 'Mayo Clinic', last_name: 'Clinic', provider_type: 'organization' as const },
+      'send the name as organization_name instead of last_name and name_search to search organizations',
+      'or drop provider_type "organization" to search individuals.',
+    ],
+  ])(
+    'suggests organization_name when %o conflicts without organization_name (#66)',
+    async (input, orgClause, indivClause) => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const { error, text } = await failure(input);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data.reason).toBe('mixed_provider_criteria');
+      expect(error.data.recovery?.hint).toContain(orgClause);
+      expect(error.data.recovery?.hint).toContain(indivClause);
+      expect(text).toContain(orgClause);
+      expect(text).toContain(indivClause);
+    },
+  );
+
+  it.each([
+    [
+      { organization_name: 'Swedish*', name_search: 'Smith' },
+      'drop name_search to search organizations',
+    ],
+    [
+      { last_name: 'Smith', provider_type: 'organization' as const },
+      'drop last_name to search organizations',
+    ],
+  ])(
+    'keeps existing drop hint when %o already has organization_name or omits name_search (#66)',
+    async (input, expectedClause) => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const { error } = await failure(input);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(error.data.reason).toBe('mixed_provider_criteria');
+      expect(error.data.recovery?.hint).toContain(expectedClause);
+      expect(error.data.recovery?.hint).not.toContain('send the name as organization_name');
+    },
+  );
+});
+
+// ── #68: group_npi clinician roster lookup & handler-enforced NPPES skip cap ──
+
+describe('searchProvidersTool group_npi roster lookup (#68)', () => {
+  beforeEach(() => {
+    initCmsDataService();
+  });
+
+  const cmsFixturesDir = resolve(import.meta.dirname, '../../fixtures/cms');
+  const loadCms = <T>(file: string): T =>
+    JSON.parse(readFileSync(resolve(cmsFixturesDir, file), 'utf8')) as T;
+
+  const cmsResources = loadCms<Record<string, unknown>>('dataset-resources.json');
+  const cmsPpe = [
+    ...loadCms<Record<string, string>[]>('spokane-ppe.json'),
+    ...loadCms<Record<string, string>[]>('providence-ppe-enrollments.json'),
+  ];
+  const cmsReassign = [
+    ...loadCms<Record<string, string>[]>('arthritis-reassignment.json'),
+    ...loadCms<Record<string, string>[]>('providence-reassignment-subset.json'),
+    ...loadCms<Record<string, string>[]>('kaiser-reassignment-subset.json'),
+  ];
+
+  function stubCmsForSearch(
+    options: {
+      cmsData?: Partial<Record<string, Record<string, unknown>[] | (() => Response)>>;
+      cmsMeta?: Partial<Record<string, unknown | (() => Response)>>;
+    } = {},
+  ) {
+    const defaultData: Record<string, Record<string, unknown>[]> = {
+      [CMS_DATASET_IDS.enrollments]: cmsPpe,
+      [CMS_DATASET_IDS.reassignments]: cmsReassign,
+    };
+    const defaultMeta: Record<string, unknown> = {
+      [CMS_DATASET_IDS.enrollments]: cmsResources.enrollments,
+      [CMS_DATASET_IDS.reassignments]: cmsResources.reassignments,
+    };
+
+    const dataCalls: string[] = [];
+    const metaCalls: string[] = [];
+
+    const fetchSpy = vi.fn(async (input: string | URL) => {
+      const url = new URL(String(input));
+      const resMatch = /\/dataset-resources\/([^/]+)$/.exec(url.pathname);
+      if (resMatch?.[1]) {
+        const id = decodeURIComponent(resMatch[1]);
+        metaCalls.push(id);
+        const override = options.cmsMeta?.[id];
+        if (typeof override === 'function') return override();
+        return new Response(JSON.stringify(override ?? defaultMeta[id]), { status: 200 });
+      }
+      const dataMatch = /\/dataset\/([^/]+)\/data$/.exec(url.pathname);
+      if (dataMatch?.[1]) {
+        const id = decodeURIComponent(dataMatch[1]);
+        dataCalls.push(id);
+        const override = options.cmsData?.[id];
+        if (typeof override === 'function') return override();
+        const rows = override ?? defaultData[id] ?? [];
+        const col = url.searchParams.get('filter[q][condition][path]') ?? '';
+        const vals = new Set(url.searchParams.getAll('filter[q][condition][value][]'));
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        const size = Number(url.searchParams.get('size') ?? '1000');
+        const filtered = rows.filter(
+          (r) => typeof r[col] === 'string' && vals.has((r[col] as string).trim()),
+        );
+        return new Response(JSON.stringify(filtered.slice(offset, offset + size)), {
+          status: 200,
+        });
+      }
+      throw new Error(`Unexpected URL in CMS search stub: ${url.href}`);
+    });
+
+    vi.stubGlobal('fetch', fetchSpy);
+    return { fetchSpy, dataCalls, metaCalls };
+  }
+
+  // Characterization: NPPES rows still emit status and skip: 1000 still succeeds
+  it('characterization: NPPES search rows still emit status on both surfaces and allow skip: 1000', async () => {
+    pageStub([ROW]);
+    const { structured, text } = await contract({ last_name: 'Abate', skip: 1000, limit: 10 });
+    expect(structured.providers[0]?.status).toBe('active');
+    expect(text).toContain('| **Status:** active');
+  });
+
+  it('rejects non-10-digit group_npi at the schema boundary and bad check digit with invalid_npi_format', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const badLen = await runToolContract(searchProvidersTool, { group_npi: '155840810' });
+    expect(badLen).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: JsonRpcErrorCode.InvalidParams } },
+    });
+
+    const { error, text } = await failure({ group_npi: '1558408105' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('invalid_npi_format');
+    expect(error.data.recovery?.hint).toMatch(/check digit/i);
+    expect(text).toMatch(/check digit/i);
+  });
+
+  it.each<z.input<typeof searchProvidersTool.input>>([
+    { group_npi: '1558408104', last_name: 'Smith' },
+    { group_npi: '1558408104', first_name: 'Jane' },
+    { group_npi: '1558408104', name_search: 'Jane Smith' },
+    { group_npi: '1558408104', organization_name: 'Arthritis' },
+    { group_npi: '1558408104', specialty: 'rheumatologist' },
+    { group_npi: '1558408104', taxonomy_description: 'Rheumatology' },
+    { group_npi: '1558408104', city: 'Spokane' },
+    { group_npi: '1558408104', state: 'WA' },
+    { group_npi: '1558408104', postal_code: '99204' },
+    { group_npi: '1558408104', provider_type: 'individual' },
+    { group_npi: '1558408104', name_role: 'provider' },
+    { group_npi: '1558408104', use_first_name_alias: false },
+    { group_npi: '1558408104', include: ['address'] },
+  ])('rejects group_npi combined with conflicting field %o', async (args) => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const { error } = await failure(args);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('conflicting_group_npi');
+    expect(error.data.recovery?.hint).toMatch(/group_npi alone/i);
+  });
+
+  it('tolerates blank string fields and include: [] alongside group_npi for form clients', async () => {
+    stubCmsForSearch();
+    const { structured } = await contract({
+      group_npi: '1558408104',
+      first_name: '',
+      last_name: '   ',
+      city: '',
+      state: '',
+      postal_code: ' ',
+      include: [],
+      limit: 20,
+    });
+    expect(structured.providers).toHaveLength(14);
+  });
+
+  it('rejects NPPES skip > 1000 in the handler with invalid_search_field and 0 fetches', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const { error, text } = await failure({ last_name: 'Smith', skip: 1001 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('invalid_search_field');
+    expect(error.message).toMatch(/1001.*1000/);
+    expect(error.data.recovery?.hint).toMatch(/continuationPostalCodes|0.*1000/i);
+    expect(text).toContain('1000');
+  });
+
+  it('returns empty providers + notice + cmsReleases on PPE not_found and individual_only (0 Reassignment calls)', async () => {
+    const spy = stubCmsForSearch();
+
+    const notFoundRes = await contract({ group_npi: '1497711311' });
+    expect(spy.dataCalls).toEqual([CMS_DATASET_IDS.enrollments]);
+    expect(notFoundRes.structured.providers).toEqual([]);
+    expect(notFoundRes.structured).not.toHaveProperty('totalCount');
+    expect(notFoundRes.structured.cmsReleases).toEqual({
+      enrollments: 'Medicare FFS Public Provider Enrollment Q4 2026',
+    });
+    expect(notFoundRes.structured.notice).toMatch(/npi_get_provider/i);
+    expect(notFoundRes.text).toContain(
+      '**CMS releases:** Enrollments: Medicare FFS Public Provider Enrollment Q4 2026',
+    );
+
+    const indivOnlyRes = await contract({ group_npi: '1912261025' });
+    expect(spy.dataCalls).toEqual([CMS_DATASET_IDS.enrollments, CMS_DATASET_IDS.enrollments]);
+    expect(indivOnlyRes.structured.providers).toEqual([]);
+    expect(indivOnlyRes.structured).not.toHaveProperty('totalCount');
+    expect(indivOnlyRes.structured.notice).toMatch(/npi_get_provider.*groups/i);
+    expect(indivOnlyRes.text).toMatch(/include: \["groups"\]/);
+  });
+
+  it('returns totalCount: 0 with notice when org has O* enrollments in PPE but empty Reassignment roster', async () => {
+    stubCmsForSearch({ cmsData: { [CMS_DATASET_IDS.reassignments]: [] } });
+    const { structured, text } = await contract({ group_npi: '1558408104' });
+    expect(structured.providers).toEqual([]);
+    expect(structured.totalCount).toBe(0);
+    expect(structured.notice).toMatch(/no clinicians/i);
+    expect(text).toContain('0 total');
+    expect(text).toContain('Group Reassignment:');
+  });
+
+  it('returns Arthritis Northwest clinicians with omitted status, CMS specialty, state, exact totalCount, and cmsReleases on both surfaces', async () => {
+    stubCmsForSearch();
+    const { structured, text } = await contract({ group_npi: '1558408104', limit: 20 });
+
+    expect(structured.providers).toHaveLength(14);
+    expect(structured.totalCount).toBe(14);
+    expect(structured).not.toHaveProperty('truncated');
+    expect(structured).not.toHaveProperty('nextPage');
+    expect(structured).not.toHaveProperty('continuationPostalCodes');
+    expect(structured.cmsReleases).toEqual({
+      enrollments: 'Medicare FFS Public Provider Enrollment Q4 2026',
+      reassignments: 'Revalidation Clinic Group Practice Reassignment Dec 2026',
+    });
+    expect(structured.providers[0]).toEqual({
+      npi: '1083346050',
+      type: 'individual',
+      name: 'Austin Brekke',
+      specialty: 'Nurse Practitioner',
+      state: 'WA',
+    });
+    expect(structured.providers[0]).not.toHaveProperty('status');
+
+    // Content parity: no Status segment, CMS specialty rendered, Location WA rendered, CMS releases rendered
+    expect(text).not.toContain('**Status:**');
+    expect(text).toContain('**NPI:** 1083346050 | **Type:** individual');
+    expect(text).toContain('**CMS specialty:** Nurse Practitioner');
+    expect(text).toContain('**Location:** WA');
+    expect(text).toContain('14 total');
+    expect(text).toContain(
+      '**CMS releases:** Enrollments: Medicare FFS Public Provider Enrollment Q4 2026; Group Reassignment: Revalidation Clinic Group Practice Reassignment Dec 2026',
+    );
+  });
+
+  it('emits concise deduplication notice on multi-enrollment groups (Providence) with deterministic dedup', async () => {
+    stubCmsForSearch();
+    const { structured, text } = await contract({ group_npi: '1194099390', limit: 10 });
+
+    expect(structured.providers).toHaveLength(5);
+    expect(structured.totalCount).toBe(5);
+    expect(structured.notice).toMatch(
+      /Deduplicated 8 CMS reassignment row\(s\) across 4 organization enrollment\(s\) to 5 distinct clinician\(s\)/i,
+    );
+    expect(text).toContain('Deduplicated 8 CMS reassignment row(s)');
+    // Deterministic winners for multi-row clinicians
+    const byNpi = new Map(structured.providers.map((p) => [p.npi, p]));
+    expect(byNpi.get('1588848428')).toMatchObject({ state: 'WA', specialty: 'General Surgery' });
+    expect(byNpi.get('1588058879')).toMatchObject({
+      state: 'GA',
+      specialty: 'Infectious Disease',
+    });
+  });
+
+  it('pages group_npi past skip=1000 from BoundedCache with 0 CMS calls on later pages, handles skip>=totalCount, and clamps limit>200', async () => {
+    const syntheticRows = Array.from({ length: 1250 }, (_, i) => ({
+      'Group Enrollment ID': 'O20031112000454',
+      'Group Legal Business Name': 'Kaiser Foundation Health Plan Of Washington',
+      'Individual Enrollment ID': `I20250101${String(i).padStart(6, '0')}`,
+      'Individual NPI': String(1000000000 + i),
+      'Individual First Name': 'Clinician',
+      'Individual Last Name': `Last${String(i).padStart(4, '0')}`,
+      'Individual Specialty Description': 'Internal Medicine',
+      'Individual State Code': 'WA',
+    }));
+    const spy = stubCmsForSearch({
+      cmsData: { [CMS_DATASET_IDS.reassignments]: syntheticRows },
+    });
+
+    // Page past skip=1000 (cold load: 2 data calls, 2 meta calls)
+    const p1000 = await contract({ group_npi: '1396810701', skip: 1000, limit: 200 });
+    expect(p1000.structured.providers).toHaveLength(200);
+    expect(p1000.structured.providers[0]?.name).toBe('Clinician Last1000');
+    expect(p1000.structured.totalCount).toBe(1250);
+    expect(p1000.structured.truncated).toBe(true);
+    expect(p1000.structured.nextPage).toEqual({ skip: 1200, limit: 200 });
+    expect(p1000.structured).not.toHaveProperty('continuationPostalCodes');
+    expect(spy.dataCalls).toHaveLength(2);
+
+    // Final page at skip=1200 -> 0 CMS calls from BoundedCache, no nextPage
+    const p1200 = await contract({ group_npi: '1396810701', skip: 1200, limit: 200 });
+    expect(p1200.structured.providers).toHaveLength(50);
+    expect(p1200.structured.providers[49]?.name).toBe('Clinician Last1249');
+    expect(p1200.structured.totalCount).toBe(1250);
+    expect(p1200.structured).not.toHaveProperty('nextPage');
+    expect(p1200.structured).not.toHaveProperty('truncated');
+    expect(spy.dataCalls).toHaveLength(2);
+    expect(spy.metaCalls).toHaveLength(2);
+
+    // skip >= totalCount -> empty + totalCount + notice, no nextPage, 0 CMS calls
+    const pastEnd = await contract({ group_npi: '1396810701', skip: 1250, limit: 200 });
+    expect(pastEnd.structured.providers).toEqual([]);
+    expect(pastEnd.structured.totalCount).toBe(1250);
+    expect(pastEnd.structured).not.toHaveProperty('nextPage');
+    expect(pastEnd.structured.notice).toMatch(/skip 1250.*1250/i);
+    expect(spy.dataCalls).toHaveLength(2);
+
+    // limit > 200 clamped with recordLimitClamp notice
+    const clamped = await contract({ group_npi: '1396810701', skip: 0, limit: 250 });
+    expect(clamped.structured.providers).toHaveLength(200);
+    expect(clamped.structured.notice).toMatch(/clamped to 200/i);
+
+    // Strict mode (NPI_CLAMP_LIMITS=false) still rejects limit > 200
+    const strictTool = createSearchProvidersTool(false);
+    expect(strictTool.input.safeParse({ group_npi: '1396810701', limit: 201 }).success).toBe(false);
+  });
+
+  it('throws a typed error rather than returning empty providers when CMS fails on group_npi', async () => {
+    stubCmsForSearch({
+      cmsData: {
+        [CMS_DATASET_IDS.reassignments]: () => new Response('bad', { status: 400 }),
+      },
+    });
+    const res = await runToolContract(searchProvidersTool, { group_npi: '1558408104' });
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      error: { code: expect.any(Number) },
+    });
   });
 });

@@ -6,7 +6,7 @@
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NppesService } from '@/services/nppes/nppes-service.js';
 import { TaxonomyService } from '@/services/taxonomy/taxonomy-service.js';
@@ -73,7 +73,7 @@ describe('NPPES response parser fuzzing', () => {
     });
 
     await fc.assert(
-      fc.asyncProperty(variant, async (sample) => {
+      fc.property(variant, async (sample) => {
         const raw = {
           number: Number(NPI),
           enumeration_type: sample.individual ? 'NPI-1' : 'NPI-2',
@@ -150,7 +150,7 @@ describe('NPPES response parser fuzzing', () => {
     });
 
     await fc.assert(
-      fc.asyncProperty(sample, async (s) => {
+      fc.property(sample, async (s) => {
         const raw = {
           number: Number(NPI),
           enumeration_type: 'NPI-2',
@@ -218,7 +218,7 @@ describe('NPPES response parser fuzzing', () => {
     });
 
     await fc.assert(
-      fc.asyncProperty(fc.array(taxonomy, { minLength: 1, maxLength: 4 }), async (taxonomies) => {
+      fc.property(fc.array(taxonomy, { minLength: 1, maxLength: 4 }), async (taxonomies) => {
         const raw = {
           number: Number(NPI),
           enumeration_type: 'NPI-1',
@@ -343,7 +343,7 @@ describe('NPPES response parser fuzzing', () => {
     const held = fc.record({ entry: fc.constantFrom(...POOL), primary: fc.boolean() });
 
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.array(held, { minLength: 1, maxLength: 5 }),
         fc.constantFrom(...FILTERS),
         async (taxonomies, filter) => {
