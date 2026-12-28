@@ -1,6 +1,6 @@
 # npi-providers-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 01:33:28
+Generated on: 2026-12-28 21:05:45
 
 ```text
 npi-providers-mcp-server/
@@ -29,6 +29,7 @@ npi-providers-mcp-server/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
+│   ├── 0.6.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -138,7 +139,6 @@ npi-providers-mcp-server/
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
 │   ├── nucc-taxonomy-csv.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -164,6 +164,9 @@ npi-providers-mcp-server/
 │   │   ├── provider-taxonomy.ts
 │   │   └── search-window.ts
 │   ├── services/
+│   │   ├── cms/
+│   │   │   ├── cms-data-service.ts
+│   │   │   └── types.ts
 │   │   ├── nppes/
 │   │   │   ├── deactivation-report.ts
 │   │   │   ├── deactivation-workbook.ts
@@ -181,6 +184,25 @@ npi-providers-mcp-server/
 │   │   └── limit-clamp.ts
 │   └── index.ts
 ├── tests/
+│   ├── fixtures/
+│   │   └── cms/
+│   │       ├── arthritis-reassignment.json
+│   │       ├── dataset-resources.json
+│   │       ├── kaiser-reassignment-subset.json
+│   │       ├── opt-out-multi-row.json
+│   │       ├── ppe-orgs-sample.json
+│   │       ├── ppe-type-33-sample.json
+│   │       ├── ppe-unfiltered-bad-col.json
+│   │       ├── providence-ppe-enrollments.json
+│   │       ├── providence-reassignment-subset.json
+│   │       ├── reassign-recent-unjoined.json
+│   │       ├── reassignment-unfiltered-bad-col.json
+│   │       ├── revoked-sample.json
+│   │       ├── spokane-groups-ppe.json
+│   │       ├── spokane-opt-out.json
+│   │       ├── spokane-order-refer.json
+│   │       ├── spokane-ppe.json
+│   │       └── spokane-reassignment.json
 │   ├── fuzz/
 │   │   ├── format-readback.fuzz.test.ts
 │   │   └── nppes-response.fuzz.test.ts
@@ -203,6 +225,8 @@ npi-providers-mcp-server/
 │   ├── scripts/
 │   │   └── nucc-taxonomy-csv.test.ts
 │   ├── services/
+│   │   ├── cms/
+│   │   │   └── cms-data-service.test.ts
 │   │   ├── nppes/
 │   │   │   ├── deactivation-report.test.ts
 │   │   │   └── nppes-service.test.ts
