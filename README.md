@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.5.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/npi-providers-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/%40cyanheads%2Fnpi-providers-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/npi-providers-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.5.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/npi-providers-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/%40cyanheads%2Fnpi-providers-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/npi-providers-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,14 +29,14 @@
 
 ## Overview
 
-The US healthcare provider directory from the NPI Registry. Search doctors and organizations by name, location, and specialty in plain language, decode any NPI to its provider record, and browse the NUCC specialty taxonomy.
+The US healthcare provider directory over the live, keyless NPPES NPI Registry, bundled NUCC specialty taxonomy, and keyless CMS Data API public files. Search doctors and organizations by name, location, specialty, or Medicare group NPI, decode any NPI to its provider record with optional Medicare fee-for-service participation and group-practice affiliations, and browse the NUCC specialty taxonomy.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
-| `npi_search_providers` | Search the NPPES registry by name, organization, an organization's authorized official, location, provider type, and specialty. Plain-language specialties resolve through the bundled NUCC taxonomy before searching. |
-| `npi_get_provider` | Fetch the NPPES professional-practice record for up to 10 NPIs — taxonomies, practice addresses, credentials, identifiers, endpoints, and status. The server withholds individual mailing addresses and checks registry misses against the monthly CMS deactivation report. |
+| `npi_search_providers` | Search the NPPES registry by name, organization, an organization's authorized official, location, provider type, and specialty (resolved through the bundled NUCC taxonomy), or pass `group_npi` alone to list a Medicare group practice's affiliated clinicians from CMS public files. |
+| `npi_get_provider` | Fetch the NPPES professional-practice record for up to 10 NPIs — taxonomies, practice addresses, credentials, identifiers, endpoints, and status — with optional CMS Medicare FFS participation (`include: ["medicare"]`) and clinician group reassignments (`include: ["groups"]`). Withholds individual mailing addresses and Opt Out street/city/ZIP, and checks registry misses against the monthly CMS deactivation report. |
 | `npi_lookup_taxonomy` | Resolve, fetch, or browse the NUCC Healthcare Provider Taxonomy — fully offline. |
 
 ### Resources
@@ -48,28 +48,30 @@ The US healthcare provider directory from the NPI Registry. Search doctors and o
 
 All resource data is also reachable via tools; the resources are convenience twins for resource-capable clients.
 
-The bundled `npi-providers-guide` skill is available at `skill://npi-providers-guide/SKILL.md`. It covers specialty cohorts, provider identity, and the limits of exhaustive directory searches.
+The bundled `npi-providers-guide` skill is available at `skill://npi-providers-guide/SKILL.md`. It covers specialty cohorts, provider identity, exhaustive directory searches, and CMS Medicare participation and group-practice lookups.
 
 ## Capability reference
 
 ### `npi_search_providers` <sub>tool</sub>
 
-- Search by `name_search` or `first_name` / `last_name` (individuals, or organizations' authorized officials with `name_role: "authorized_official"`, which requires a first or last name), `organization_name` (organizations), `provider_type`, `city` / `state` / `postal_code` (practice addresses only, two-letter state codes in either case), and a plain-language `specialty` resolved through the bundled NUCC taxonomy, or `taxonomy_description` (a NUCC code, an exact display name, or the registry's description text, never together with `specialty`). Latin accents in effective names and cities are stripped, with the searched spelling in `notice`.
+- Search NPPES by `name_search` (single token maps to `last_name` only; two or more tokens map first and last), `first_name` / `last_name` (individuals, or organizations' authorized officials with `name_role: "authorized_official"`, which requires a first or last name), `organization_name` (organizations), `provider_type`, `city` / `state` / `postal_code` (practice addresses only, two-letter state codes in either case), and a plain-language `specialty` resolved through the bundled NUCC taxonomy, or `taxonomy_description` (a NUCC code, an exact display name, or the registry's description text, never together with `specialty`). Latin accents in effective names and cities are stripped, with the searched spelling in `notice`.
 - `taxonomy_description` passes through a display name that starts a NUCC classification or specialization (`Critical Access Hospital`). Unknown and inactive codes fail locally. Resolved searches keep only providers holding a resolved code, with classification codes covering the whole classification. A newer code counts under a classification if it shares a resolved code’s first four characters and its description is the classification text alone or followed by `, `. Free text is unfiltered.
-- Pair a state with another criterion. Keep individual and organization criteria separate. A trailing `*` needs at least two leading characters. `postal_code` takes a five-digit ZIP, `ddddd-dddd` (sent as nine digits), or a 2–9 digit prefix ending in `*`. Bare 2–4 or 6–8 digit values match exactly. Lettered codes can miss providers, so search by `city` instead. `limit` defaults to 10 and clamps to 200, `skip` ranges from 0 to 1000.
-- Compact rows show `npi`, name, `status`, primary taxonomy and primary practice `city` / `state` / `postalCode`. `matchedLocation`, `matchedOtherName` and `matchedTaxonomy` explain secondary matches. **Matched specialty** shows the first qualifying taxonomy when a resolved search matched outside the primary. `resolvedTaxonomies` and `appliedTaxonomyDescription` show what was searched. NUCC fills missing descriptions where possible (`descriptionSource: "nucc"`). Authorized-official searches add `authorizedOfficial` when available.
+- Pair a state with another criterion. Keep individual and organization criteria separate. A trailing `*` needs at least two leading characters. `postal_code` takes a five-digit ZIP, `ddddd-dddd` (sent as nine digits), or a 2–9 digit prefix ending in `*`. Bare 2–4 or 6–8 digit values match exactly. Lettered codes can miss providers, so search by `city` instead. `limit` defaults to 10 and clamps to 200; NPPES `skip` ranges from 0 to 1000.
+- Compact NPPES rows show `npi`, name, `status`, primary taxonomy and primary practice `city` / `state` / `postalCode`. `matchedLocation`, `matchedOtherName` and `matchedTaxonomy` explain secondary matches. **Matched specialty** shows the first qualifying taxonomy when a resolved search matched outside the primary. `resolvedTaxonomies` and `appliedTaxonomyDescription` show what was searched. NUCC fills missing descriptions where possible (`descriptionSource: "nucc"`). Authorized-official searches add `authorizedOfficial` when available.
 - `use_first_name_alias` controls upstream variants. `appliedFirstNameAlias` reports the effective setting (default true) for non-wildcard first names. Otherwise, supplying the option adds a notice.
-- `include: ["address", "taxonomies"]` adds `practiceAddress` for the matching `LOCATION` (primary by default) and all reported `taxonomies` in registry order. A secondary practice without a purpose label can match a location but supplies no `practiceAddress`. Request either field independently. A missing list leaves coverage unknown. `[]` means the registry returned an empty list.
-- The registry gives no true total. A full page names `nextPage`, and the terminal window (`skip` 1000, `limit` 200) returns `continuationPostalCodes`, the `postal_code` values that continue the search. A 2–4 or 6–8 digit prefix lists its exact digits first (matching only a code recorded with exactly those digits), then its ten longer prefixes.
-- Typed error reasons: `no_search_criteria`, `conflicting_specialty`, `mixed_provider_criteria`, `official_name_required`, `unresolved_specialty`, `unmatched_taxonomy_description`, `invalid_search_field`
+- `include: ["address", "taxonomies"]` adds `practiceAddress` for the matching `LOCATION` (primary by default) and all reported `taxonomies` in registry order on NPPES searches (non-empty `include` is not accepted with `group_npi`). A secondary practice without a purpose label can match a location but supplies no `practiceAddress`. Request either field independently. A missing list leaves coverage unknown. `[]` means the registry returned an empty list.
+- Standalone `group_npi`: pass a 10-digit organization NPI alone (only `limit` and unbounded `skip` may accompany it — incompatible with NPPES criteria, `provider_type`, `name_role`, `use_first_name_alias`, and non-empty `include`) to list Medicare clinicians affiliated with that group from CMS Public Provider Enrollment (`O*` enrollments) and Revalidation Reassignment. Returns exact `totalCount` and `cmsReleases`; rows carry CMS free-text `specialty` and enrollment `state`, omit NPPES `status`, and page past `skip` 1000 without the NPPES 1200-match cap.
+- NPPES gives no true total. A full NPPES page names `nextPage`, and the terminal window (`skip` 1000, `limit` 200) returns `continuationPostalCodes`, the `postal_code` values that continue the search. A 2–4 or 6–8 digit prefix lists its exact digits first (matching only a code recorded with exactly those digits), then its ten longer prefixes.
+- Typed error reasons: `no_search_criteria`, `conflicting_specialty`, `mixed_provider_criteria`, `official_name_required`, `unresolved_specialty`, `invalid_npi_format`, `conflicting_group_npi`, `unmatched_taxonomy_description`, `invalid_search_field`
 
 ---
 
 ### `npi_get_provider` <sub>tool</sub>
 
-- Accepts `npis` (`npi` and `npi_numbers` work as aliases): a single NPI or up to 100 raw entries, each exactly 10 digits. Deduplicates, checks every check digit, then looks up the first 10 distinct valid NPIs; optional `unprocessed` lists the remaining valid NPIs in order. With `NPI_CLAMP_LIMITS=false`, the raw array maximum is 10
+- Accepts `npis` (`npi` and `npi_numbers` work as aliases): a single NPI or up to 100 raw entries, each exactly 10 digits. Deduplicates, checks every check digit, then looks up the first 10 distinct valid NPIs; optional `unprocessed` lists the remaining valid NPIs in order. With `NPI_CLAMP_LIMITS=false`, the raw array maximum is 10.
 - `found` holds records with taxonomies, licenses, practice addresses, credentials, identifiers, FHIR/Direct endpoints and status. Individuals retain only LOCATION rows in `addresses` and all secondary `practiceLocations` except those marked MAILING. Organizations retain both lists in full. A reported practice address can also be a residence. NUCC fills blank taxonomy descriptions when possible, marked `descriptionSource: "nucc"`. Retry `errored` lookups. `invalid` NPIs failed the check digit and were never sent.
-- `notFound` lists registry misses. A match in the monthly [CMS report](https://download.cms.gov/nppes/NPI_Files.html) adds `reason: "deactivated"` and `deactivatedOn`. `deactivationReportDate` dates the snapshot. An unmatched NPI has unknown status. A report outage adds a notice.
+- Optional `include: ["medicare", "groups"]` enriches `found` records from the keyless CMS Data API alongside release labels in `cmsReleases` (omitting `include` or passing `[]` makes zero CMS Data API calls): `"medicare"` attaches `medicare` (`enrollments` with `canBill`, `orderRefer`, `optOuts` with street/city/ZIP withheld, `revocations`); `"groups"` attaches `groups` (`npi?`, `name`, `state?`, `reassignments?`) on individual clinicians only (organizations omit `groups` with a notice pointing to `npi_search_providers` `group_npi`; `npi` is omitted when quarterly PPE lags monthly Reassignment or cannot be read; `reassignments` is the per-enrollment row count). Unreadable CMS datasets degrade independently under a 52 s optional budget — `[]` or `orderRefer: null` means not listed, while an omitted field means unavailable (named in `notice`).
+- `notFound` lists registry misses. A match in the monthly [CMS report](https://download.cms.gov/nppes/NPI_Files.html) adds `reason: "deactivated"` and `deactivatedOn`. `deactivationReportDate` dates the snapshot. An unmatched NPI has unknown status. A report outage adds a cause-specific notice (`timeout`, `download_failed`, or `unreadable`).
 - `invalid_npi_format` means all check digits failed. With no records, a registry failure takes precedence. Otherwise a dated match yields success and undated misses alone return `none_found`. Errors retain invalid and unprocessed NPIs in both text and structured data.
 
 ---
@@ -101,16 +103,17 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 NPI/NPPES-specific:
 
-- **Keyless** — runs against the public CMS NPPES NPI Registry API (v2.1) with no API key or account
-- **Bundled NUCC taxonomy** — the 883-code Healthcare Provider Taxonomy (v26.1) ships in the image and loads into an in-memory index at startup, so specialty resolution and code lookups work fully offline with no second upstream
+- **Keyless** — runs against the public CMS NPPES NPI Registry API (v2.1) and the CMS Data API (v1) with no API key or account
+- **Bundled NUCC taxonomy** — the 883-code Healthcare Provider Taxonomy (v26.1) ships in the image and loads into an in-memory index at startup, so specialty resolution and code lookups work fully offline
+- **Optional CMS Medicare & group-practice lookups** — opt in to Medicare FFS enrollment, ordering/referring, opt-out affidavits, revocations, clinician group reassignments, and organization clinician rosters; individual mailing addresses and Opt Out street/city/ZIP are withheld
 - Specialty resolution turns a vague term ("heart doctor") into the precise taxonomy description the registry filters on, and echoes the match back for the agent to verify
-- Detects the registry's quirk of returning HTTP 200 with an `Errors[]` body on validation failure and maps it to typed, recoverable error reasons
+- Detects NPPES's quirk of returning HTTP 200 with an `Errors[]` body on validation failure and maps it to typed, recoverable error reasons
 
 Agent-friendly output:
 
-- Provenance on search — the resolved taxonomy and the exact `taxonomy_description` sent to the registry are echoed back, so agents can see what was actually searched and re-run with a different code
-- Honest pagination — the returned count is disclosed as the page size, never a fabricated grand total; a full page names the exact next page, and a broad query that hits the 1200-match reachable ceiling gets the `postal_code` values (the exact digits plus prefixes) that continue it
-- Graceful partial failure — `npi_get_provider` returns per-NPI `found` / `notFound` / `errored` / `invalid` rows instead of failing the whole batch
+- Provenance on every response — search echoes the resolved taxonomy and exact `taxonomy_description` sent to NPPES; CMS lookups surface dataset release labels in `cmsReleases` and distinguish absent records (`[]`/`null`) from unreadable datasets (omitted + notice)
+- Honest pagination — NPPES counts are disclosed as page sizes with `nextPage` and `continuationPostalCodes` at the 1200-match ceiling, while `group_npi` rosters return exact `totalCount` and page past `skip` 1000
+- Graceful partial failure — `npi_get_provider` returns per-NPI `found` / `notFound` / `errored` / `invalid` rows and degrades optional CMS datasets independently instead of failing the whole batch
 
 ## Getting started
 
@@ -143,12 +146,12 @@ No API key is required. For Docker or a source build, see [Running the server](#
 
 ## Configuration
 
-No variables are required. On a confirmed registry miss, `npi_get_provider` downloads the public monthly report from `download.cms.gov` and caches it in memory for 24 hours. This download sends no NPIs and is independent of `NPPES_API_BASE_URL`.
+No variables are required. On a confirmed registry miss, `npi_get_provider` downloads the public monthly report from `download.cms.gov` and caches it in memory for 24 hours. Optional CMS Data API calls (`npi_get_provider` `include` and `npi_search_providers` `group_npi`) query `https://data.cms.gov/data-api/v1` with no API key. Both CMS sources are independent of `NPPES_API_BASE_URL`; CMS Data API calls share `NPPES_TIMEOUT_MS`.
 
 | Variable | Description | Default |
 |:---|:---|:---|
 | `NPPES_API_BASE_URL` | NPPES NPI Registry API base URL. Override for a private mirror or testing. | `https://npiregistry.cms.hhs.gov/api` |
-| `NPPES_TIMEOUT_MS` | Per-request HTTP timeout for NPPES calls, in milliseconds. | `15000` |
+| `NPPES_TIMEOUT_MS` | Per-request HTTP timeout for NPPES and CMS Data API calls, in milliseconds. | `15000` |
 | `NPI_CLAMP_LIMITS` | Clamp search limits to 200 and taxonomy limits to 50; accept 100 raw NPIs while looking up ten distinct valid NPIs. False restores schema upper bounds of 200, 50 and ten raw NPIs. Every actual clamp emits a notice, log and counter event. | `true` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | Port for the HTTP server. | `3010` |
@@ -172,7 +175,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+). The NPPES registry is keyless and the NUCC taxonomy is bundled.
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+). NPPES and the CMS Data API are keyless and the NUCC taxonomy is bundled.
 
 - **Clone and install:**
 
@@ -219,6 +222,7 @@ The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). |
 | `src/mcp-server/resources` | Resource definitions (`*.resource.ts`). |
+| `src/services/cms` | Keyless CMS Data API v1 client — Medicare FFS participation, clinician group affiliations, group rosters, and `BoundedCache` caching. |
 | `src/services/nppes` | NPPES API client, validation, normalization and CMS deactivation report reader. |
 | `src/services/taxonomy` | Bundled NUCC taxonomy service — in-memory index for resolve / get / browse. |
 | `skills/` | Published agent guide, delivered with the package and over MCP. |
@@ -235,7 +239,7 @@ See [`CLAUDE.md`/`AGENTS.md`](./CLAUDE.md) for development guidelines and archit
 
 ## Data attribution
 
-Provider data from the [CMS NPPES NPI Registry](https://npiregistry.cms.hhs.gov/) (public domain). The bundled specialty codes are the [NUCC Health Care Provider Taxonomy](https://www.nucc.org/index.php/code-sets-mainmenu-41/provider-taxonomy-mainmenu-40), © American Medical Association on behalf of the National Uniform Claim Committee (NUCC), redistributed unmodified beyond formatting under the [NUCC permission](https://www.nucc.org/index.php/nucc-structure-mainmenu-36/contact-us-mainmenu-34?id=111). See [`NOTICE`](NOTICE).
+Provider directory data from the [CMS NPPES NPI Registry](https://npiregistry.cms.hhs.gov/) and Medicare participation and group-reassignment datasets from the [CMS Data API](https://data.cms.gov/) (public domain). The bundled specialty codes are the [NUCC Health Care Provider Taxonomy](https://www.nucc.org/index.php/code-sets-mainmenu-41/provider-taxonomy-mainmenu-40), © American Medical Association on behalf of the National Uniform Claim Committee (NUCC), redistributed unmodified beyond formatting under the [NUCC permission](https://www.nucc.org/index.php/nucc-structure-mainmenu-36/contact-us-mainmenu-34?id=111). See [`NOTICE`](NOTICE).
 
 ## Contributing
 

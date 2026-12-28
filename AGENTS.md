@@ -2,9 +2,9 @@
 
 **Server:** npi-providers-mcp-server
 **Version:** 0.5.3
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -13,15 +13,15 @@
 
 ## Overview
 
-US healthcare provider directory over the live, **keyless** NPPES NPI Registry API (v2.1), plus a **bundled NUCC Healthcare Provider Taxonomy** code set (883 codes, v26.1) for offline specialty resolution. Three tools, two resources, no prompts:
+US healthcare provider directory over the live, **keyless** NPPES NPI Registry API (v2.1), a **bundled NUCC Healthcare Provider Taxonomy** code set (883 codes, v26.1) for offline specialty resolution, and the live, **keyless** CMS Data API v1 (`https://data.cms.gov/data-api/v1`) for optional Medicare FFS participation and group-practice lookups. Three tools, two resources, no prompts:
 
-- `npi_search_providers` — search by name, organization, an organization's authorized official, location, provider type, and specialty; plain-language specialties resolve through the bundled taxonomy before searching, and a NUCC code or display name in `taxonomy_description` decodes to the text the registry searches on. Search can return the matching practice address and all reported taxonomies directly from the same page.
-- `npi_get_provider` — accepts up to 100 raw NPIs, deduplicates and checks every check digit, then decodes ten valid NPIs with partial-success reporting and an explicit `unprocessed` remainder. Individuals retain only LOCATION rows in addresses and all secondary practiceLocations except those marked MAILING. Organizations retain both lists in full. Confirmed registry misses are checked against the CMS monthly report. Keep dated deactivations in `notFound` and leave other misses unresolved.
+- `npi_search_providers` — search NPPES by name, organization, an organization's authorized official, location, provider type, and specialty (plain-language specialties resolve through the bundled taxonomy before searching, and a NUCC code or display name in `taxonomy_description` decodes to the text the registry searches on; `include: ["address", "taxonomies"]` adds practice address and full taxonomies; handler enforces NPPES `skip <= 1000`), or pass `group_npi` alone (with optional `limit` and unbounded `skip`) to list the Medicare clinicians affiliated with an organization from CMS Public Provider Enrollment and Revalidation Reassignment (`totalCount`, `cmsReleases`, CMS free-text `specialty`, omits NPPES `status`).
+- `npi_get_provider` — accepts up to 100 raw NPIs, deduplicates and checks every check digit, then decodes ten valid NPIs with partial-success reporting and an explicit `unprocessed` remainder. Individuals retain only LOCATION rows in addresses and all secondary practiceLocations except those marked MAILING; organizations retain both lists in full. Optional `include: ["medicare", "groups"]` enriches `found` records from CMS Data API (four Medicare FFS datasets with Opt Out street/city/ZIP withheld, and individual clinicians' Medicare group reassignments joined to PPE; organizations omit `groups` with a notice) alongside `cmsReleases` under a shared 52 s optional-CMS budget with independent per-dataset degradation. Confirmed registry misses are checked against the CMS monthly deactivation report (`DeactivationReport` classifies failure causes `timeout` / `download_failed` / `unreadable` and logs once per failed refresh). Keep dated deactivations in `notFound` and leave other misses unresolved.
 - `npi_lookup_taxonomy` — offline NUCC resolver: `resolve` / `get` / `browse`.
 - `npi://provider/{npi}` and `npi://taxonomy/{code}` — read-only records. The provider resource uses only the registry and returns `no_record` on a miss.
-- `skill://npi-providers-guide/SKILL.md` — published guide for specialty cohorts and directory completeness, delivered from root `skills/`.
+- `skill://npi-providers-guide/SKILL.md` — published guide for specialty cohorts, directory completeness, and CMS Medicare participation / group-practice workflows, delivered from root `skills/`.
 
-The server uses `nppes` (live HTTP, detects the registry's HTTP-200-with-`Errors[]` validation envelope and maps it to typed contract reasons; a structurally malformed body is retried, then surfaces as `ServiceUnavailable`) and `taxonomy` (in-memory NUCC index loaded at startup). Only the provider tool downloads the public monthly report from `download.cms.gov`, caching a validated snapshot in memory for 24 hours. No API key — `MCP_AUTH_MODE=none`, no `auth` scopes; all tools are read-only over public professional-practice data.
+The server uses `nppes` (live HTTP, detects the registry's HTTP-200-with-`Errors[]` validation envelope and maps it to typed contract reasons; a structurally malformed body is retried, then surfaces as `ServiceUnavailable`), `cms` (`CmsDataService` over keyless `data.cms.gov/data-api/v1` with `IN`-filter chunking ≤100 values / <8,192 chars, mandatory client-side column verification, and `BoundedCache` for release labels at 6 h TTL and deduplicated group rosters at 16 MiB / 128 entries / 30 min TTL), and `taxonomy` (in-memory NUCC index loaded at startup). Only `npi_get_provider` downloads the public monthly deactivation report from `download.cms.gov`, caching a validated snapshot in memory for 24 hours. No API key — `MCP_AUTH_MODE=none`, no `auth` scopes; all tools are read-only over public professional-practice data.
 
 ---
 
@@ -124,7 +124,7 @@ await createApp({
 
 `sessionMode: 'stateless'` declares the HTTP session posture in `src/` rather than leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value (an empty string and an unsubstituted `${…}` placeholder read as unset and fall through to the option). Stateless is correct here because no tool or resource calls `ctx.requestInput` — nothing needs a session to answer a mid-handler prompt, so `require: 'stateful'` does not apply. Keep `.env.example`, the `Dockerfile` `ENV`, and the README env table at `stateless` alongside it.
 
-`createApp({ teardown })` is the `setup()` counterpart — release a watcher, socket, or non-`unref()`'d timer there. It runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling). Neither service allocates one: `NppesService` holds only a base URL and a timeout (each call's `AbortSignal` comes from the request), and `TaxonomyService` is an in-memory `Map` built once at startup. There is nothing to release, so no `teardown` is declared — add one the moment a service grows a handle that outlives a request.
+`createApp({ teardown })` is the `setup()` counterpart — release a watcher, socket, or non-`unref()`'d timer there. It runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling). None of the services allocates a handle that outlives a request: `NppesService` holds only a base URL and a timeout (each call's `AbortSignal` comes from the request), `TaxonomyService` is an in-memory `Map` built once at startup, `CmsDataService` holds in-memory `BoundedCache` instances (lazy TTL expiry, no background timers) with per-request `AbortSignal`s, and `DeactivationReport` clears its per-refresh timeout when the refresh settles or waiters depart. There is nothing to release, so no `teardown` is declared — add one the moment a service grows a handle that outlives a request.
 
 ---
 
@@ -142,11 +142,11 @@ Handlers receive a unified `ctx` object. Key properties:
 | `ctx.clientCapabilities` | What the client declared for this request, `undefined` when no view exists. Decides whether to ask for optional context (e.g. roots); never a reason to skip a consent prompt. |
 | `ctx.enrich` | Success-path agent context (empty-result notices, query echo, pagination totals) — `ctx.enrich(...)` or `.notice()` / `.total()` / `.echo()` / `.truncated()`. Reaches `structuredContent` and `content[]`; lands only when the definition declares an `enrichment` block (no-op otherwise). `npi_search_providers` echoes the resolved taxonomy and pagination caveats through it. |
 | `ctx.content` | Non-text content blocks — `.image(data, mimeType)`, `.audio(data, mimeType)`, or `ctx.content(block)` for a raw block. Prepended to `content[]` after `format()`; never enters `structuredContent`. |
-| `ctx.signal` | `AbortSignal` for cancellation — forwarded into `fetchWithTimeout` in the NPPES service. |
+| `ctx.signal` | `AbortSignal` for cancellation — forwarded into `fetchWithTimeout` in `NppesService` and `CmsDataService`, and into `DeactivationReport.read`. |
 | `ctx.requestId` | Request ID — the one every log record of the call carries and its error envelope returns as `data.requestId`. |
 | `ctx.tenantId` | Tenant ID from JWT; `'default'` for stdio or HTTP with auth off. |
 
-This server is stateless. The NUCC index and CMS report cache hold public reference data shared across requests. There are no `ctx.state`, `ctx.requestInput` or `ctx.inputs` call sites.
+This server is stateless. The NUCC index, CMS deactivation report cache, and CMS Data API `BoundedCache` stores (6 h dataset release labels; 16 MiB / 128-entry / 30 min group rosters) hold public reference data shared across requests. There are no `ctx.state`, `ctx.requestInput` or `ctx.inputs` call sites.
 
 ---
 
@@ -154,7 +154,7 @@ This server is stateless. The NUCC index and CMS report cache hold public refere
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches `data.retryable` unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. `npi_search_providers`'s `invalid_search_field` and `unmatched_taxonomy_description` are the two such entries here; the NPPES service raises them from its `Errors[]`-on-200 mapping. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches `data.retryable` unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. `npi_search_providers`'s `unmatched_taxonomy_description` is the one such entry here (raised by `NppesService` from NPPES error `14`; `invalid_search_field` is thrown both by the handler for NPPES `skip > 1000` and by `NppesService` for upstream field errors). Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -200,10 +200,13 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 src/
   index.ts                                   # createApp() entry point — registers tools/resources, inits services
   config/
-    server-config.ts                         # NPPES upstream settings and NPI_CLAMP_LIMITS
+    server-config.ts                         # NPPES upstream settings and NPI_CLAMP_LIMITS (timeoutMs shared with CmsDataService)
   services/
+    cms/
+      cms-data-service.ts                     # CMS Data API v1 client — IN-filter chunking, column verification, BoundedCache (releases + group rosters)
+      types.ts                                # CMS dataset UUIDs, raw upstream row shapes, normalized Medicare/group domain types
     nppes/
-      deactivation-report.ts                  # CMS report download and shared cache
+      deactivation-report.ts                  # CMS monthly deactivation report download, shared cache, discriminated failure causes + log-once
       deactivation-workbook.ts                # Extract dated NPI rows from the CMS workbook
       nppes-service.ts                        # NPPES API v2.1 client — query build, Errors[]-on-200 detection, normalization
       other-name-match.ts                     # Whether a search row matched through an other (former/DBA) name
@@ -211,17 +214,19 @@ src/
       types.ts                                # NPPES domain + raw types
     taxonomy/
       taxonomy-service.ts                     # In-memory NUCC index — resolve / get / browse, code → registry search text, taxonomy_description decode
-      taxonomy-data.ts                         # Generated bundled NUCC index (883 codes)
+      taxonomy-data.ts                        # Generated bundled NUCC index (883 codes)
       types.ts                                # TaxonomyEntry / TaxonomySection / TaxonomyStatus
       data/nucc_taxonomy_261.csv              # Source CSV (v26.1); regenerate taxonomy-data.ts from it
+  utils/
+    limit-clamp.ts                            # Telemetry counter + logging when NPI_CLAMP_LIMITS clamps a request
   mcp-server/
-    npi-check-digit.ts                        # NPI check digit (Luhn over 80840 + NPI) — shared by the NPI tool and resource
+    npi-check-digit.ts                        # NPI check digit (Luhn over 80840 + NPI) — shared by npi_get_provider, group_npi, and provider resource
     search-window.ts                          # 1200-match window: next page, postal_code continuation (exact value + prefixes)
     heading-text.ts                           # ATX heading text: line breaks collapsed, then Markdown-escaped
     provider-taxonomy.ts                      # Taxonomy schema and Markdown for full entries in search and lookup
     tools/definitions/
-      search-providers.tool.ts                # npi_search_providers
-      get-provider.tool.ts                    # npi_get_provider
+      search-providers.tool.ts                # npi_search_providers (NPPES search + standalone CMS group_npi roster)
+      get-provider.tool.ts                    # npi_get_provider (NPPES batch + optional CMS medicare/groups + deactivation report)
       lookup-taxonomy.tool.ts                 # npi_lookup_taxonomy
     resources/definitions/
       provider.resource.ts                    # npi://provider/{npi}
@@ -229,6 +234,8 @@ src/
 ```
 
 No `prompts/` — this server defines no prompts. The bundled NUCC index in `taxonomy-data.ts` is generated from `data/nucc_taxonomy_261.csv` by `scripts/generate-taxonomy-data.ts`, which parses the CSV through `scripts/nucc-taxonomy-csv.ts`: every column is kept, and each entry's `status` (`inactive` when its Notes say `marked inactive`) and `replacedBy` are derived there, failing the build when a named replacement is missing or inactive. Refresh on NUCC's twice-yearly release by replacing the CSV, bumping `CSV_VERSION`, and re-running it. `resolve` never returns inactive codes; `get`, `browse`, and the resource do.
+
+**Tests and CMS fixtures:** `tests/fixtures/cms/` holds recorded live CMS Data API JSON payloads (PPE enrollments, Order and Referring, multi-row Opt Out Affidavits, Revoked with blank-NPI rows, Revalidation Reassignment subsets, recent unjoined reassignments, ignored-column responses, and `/dataset-resources/{id}` responses) consumed offline by `tests/services/cms/cms-data-service.test.ts`, `tests/mcp-server/tools/get-provider.tool.test.ts`, and `tests/mcp-server/tools/search-providers.tool.test.ts`. Keep CMS unit and tool tests offline against fixtures rather than hitting `data.cms.gov` in the default suite.
 
 ---
 
@@ -316,7 +323,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc (`docs/tree.md`) |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -329,8 +336,6 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run changelog:check` | Verify `CHANGELOG.md` is in sync (used by devcheck) |
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
 | `bun run release:github` | Create the GitHub release from the current tag |
-
-**fast-check hold.** Keep `fast-check` on the latest 4.x release while `@cyanheads/mcp-ts-core` requires `^4.9.0` as a peer. Remove the `devcheck.config.json` allowlist entry once the framework accepts 5.x.
 
 **CI is one file.** `.github/workflows/codeql.yml` (scaffolded) is the only GitHub Actions workflow: CodeQL is GitHub-owned end to end, and the file runs only while the repo's CodeQL *default setup* is turned off. Verification — `devcheck`, tests, the release gates — runs locally; don't add a workflow that re-runs it.
 
@@ -396,11 +401,12 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 
 - [ ] Keyless invariant holds — no required env var, `MCP_AUTH_MODE=none`, no `auth` scopes on any tool/resource
 - [ ] NPPES service detects the HTTP-200-with-`Errors[]` validation envelope and throws a typed contract reason (never returns an empty result set as "no providers")
-- [ ] Pagination honesty — output discloses page-size-not-total and the 1200-match reachable ceiling; never fabricate a grand total
+- [ ] Pagination honesty — NPPES searches disclose page-size-not-total and the 1200-match reachable ceiling (`skip <= 1000` enforced in handler) and never fabricate a grand total; `group_npi` lookups return exact `totalCount` and support unbounded `skip`
 - [ ] Specialty resolution echoes the matched taxonomy (code + description) back to the caller
-- [ ] Taxonomy code format `^\d{3}[A-Z0-9]{6}X$`; NPI format `^\d{10}$` — validated in schema before any API call; the NPI check digit is verified in the `npi_get_provider` / `npi://provider/{npi}` handlers (never the service) before any API call
+- [ ] Taxonomy code format `^\d{3}[A-Z0-9]{6}X$`; NPI format `^\d{10}$` — validated in schema before any API call; the NPI check digit is verified in the `npi_get_provider`, `npi_search_providers` (`group_npi`), and `npi://provider/{npi}` handlers (never the service) before any API call
+- [ ] CMS Data API invariants hold — zero CMS calls when `include` is omitted on `npi_get_provider`, client-side column verification on every CMS query, Opt Out street/city/ZIP strictly withheld, and empty/`null` (read, not listed) kept distinct from omitted fields (unreadable, with notice)
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
