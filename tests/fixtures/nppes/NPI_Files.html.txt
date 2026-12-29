@@ -1,0 +1,128 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3c.org/TR/1999/REC-html401-19991224/loose.dtd">
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
+<style type="text/css">
+	.pStyle{
+		padding-left: 20px; margin: 0px;
+	}
+    a:hover {
+	color: rgb(255, 120, 0); text-decoration: underline;
+    }
+    .mainbox {
+	margin: 0px 0.5em; padding: 0px; border: 1px solid currentColor; font-family: "Lucida Grande", Verdana, Arial, Helvetica, sans-serif; font-size: 1em;
+    }
+    .mainbox h2 {
+	padding-left: 5px; font-size: 1em; margin:5px 0px 30px 0px;
+	}
+    .header-background {
+	background-image: url('images/Top_Banner1A.png'); background-position: center; background-size: contain; height: 44px; align-items: center; display: flex; justify-content: flex-start; margin-top: 15px;
+	}
+    .header-background h1 {
+	font-size: 2em; color: white; font-family: "Georgia"; font-weight: normal;
+    }
+    .content-bulletlist ul {
+	list-style: none; margin: 0px 0.7em; padding-left: 5px; position: relative; top: -13px;
+    }
+    .content-bulletlist li {
+	background-position: 0px 0.3em; margin: 2em 0px; padding-left: 1.1em; list-style: none; white-space: nowrap; overflow: hidden; font-size: 0.8em;
+    }
+    .npi-file-list li {
+	background-position: 0px 0.3em; margin: 0.25em 3px; padding-left: 1.2em; 
+    }
+    .npi-file-list ul{
+	padding-left: 10px; font-size: 1em; margin:5px 0px 30px 0px; position: relative; top: -13px;
+    }
+    .npi-file-list ol {
+	background-position: 0px 0.3em; margin: 0.25em 3px; padding-left: 3.5em; 
+    }
+    
+
+</style>
+<html>
+<head>
+	<meta content="IE=11.0000" http-equiv="X-UA-Compatible">
+	<meta http-equiv="Content-Type" content="text/html; charset=ISO-8859-1">
+	<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+	<meta http-equiv="Pragma" content="no-cache">
+	<meta http-equiv="Expires" content="0">
+	<title>NPI Files</title>	 
+	<link href="css/screen1.css" rel="stylesheet" type="text/css"> 
+	<meta name="GENERATOR" content="MSHTML 11.00.9600.19377">
+    
+</head>
+<body>
+    
+    <header class="header-background">
+        <h1 tabindex="0" id="npi-files">NPI Files</h1>
+    </header>
+    <br>
+	<div class="mainbox">
+        <p><a href="#main-content" style="border-left-width: 0px; display: none;">Content Section</a></p>
+        <div id="main-content" aria-labelledby="Important-info" tabindex="0">
+            <h2 style="position: relative; top: -13px;" id="Important-info">Important Information:</h2>
+        </div>
+
+        <div class="content-bulletlist">
+        <ul>
+             <p tabindex="0"><strong>Effective 03/03/2026</strong> NPPES will no longer support Version 1 of the Monthly and Weekly Downloadable File. Version 2 includes all updated field lengths with extended character limits for First Name and Legal Business Name fields. We strongly recommend using Version (V.2) moving forward as this will have the most correct provider data available due to the expanded record lengths.
+             </p>
+            </ul>
+        </div>
+       
+
+        <div class="npi-file-list">
+         <ul>   
+                <h2 tabindex="0" style="margin-top:18px;"><strong>Each zipped NPPES Downloadable file will include the following 3 reference files:</strong></h2>
+                <ol>
+                    <li tabindex="0"><strong>Other Name Reference File - </strong> this file contains additional Other Names associated with Type 2 NPIs.</li>
+                    <li tabindex="0"><strong>Practice Location Reference File - </strong>this file contains all the non-primary Practice Locations associated with Type 1 and Type 2 NPIs.</li>
+                    <li tabindex="0"><strong>Endpoint Reference File - </strong> this file contains all Endpoints associated with Type 1 and Type 2 NPIs.</li>
+                </ol>
+            <p tabindex="0" style="padding-left: 5px;">Detailed information about the NPI files is included in the Data Dissemination File - Readme file.</p>
+         <ul>   
+        </div>
+
+        <div class="content-bulletlist">
+            <ul> 
+                <p tabindex="0"><strong>If you have any questions, contact CMS at <a href="mailto:customerserviceNPIenumerator@cms.hhs.gov" aria-label="customerserviceNPIenumerator@cms.hhs.gov">customerserviceNPIenumerator@cms.hhs.gov</a>.</strong></p>
+                <p tabindex="0"><span style="text-decoration: underline;">Please Note:</span> Issuance of an NPI does not ensure or validate that the Health Care Provider is Licensed or Credentialed. For more information, please refer to <a href="https://www.cms.gov/Outreach-and-Education/Medicare-Learning-Network-MLN/MLNProducts/Downloads/NPI-What-You-Need-To-Know.pdf" target="_blank" aria-label="NPI What You Need to know">NPI: What You Need to Know</a>.</p>
+            </ul>
+        </div> 
+        
+        <div class="content-bulletlist">
+            <div style="padding-left: 10px;">
+
+    <div aria-labelledby="monthy-v2">
+        <h2 tabindex="0" id="monthy-v2">
+            Monthly NPPES Downloadable File Version 2 (V.2)
+        </h2>
+								<li tabindex='0'><a id='DDSMTH.ZIP.D' href='./NPPES_Data_Dissemination_December_2026_V2.zip' aria-label='NPPES Data Dissemination V.2 (December 14, 2026)'>NPPES Data Dissemination V.2 (December 14, 2026)</a> - ZIP format (1,084.84 MB)</li>
+    </div>
+
+    <div aria-labelledby="monthy-npi-deactivation-v2">
+        <h2 tabindex="0" id="monthy-npi-deactivation-v2">
+            Monthly NPI Deactivation File Version 2 (V.2)
+        </h2>
+								<li tabindex='0'><a id='DDSDEACTIVATEMTH.ZIP.D' href='./NPPES_Deactivated_NPI_Report_121426_V2.zip' aria-label='NPPES Data Dissemination V.2 - Monthly Deactivation Update - December 14, 2026'>NPPES Data Dissemination V.2 - Monthly Deactivation Update - December 14, 2026</a> - ZIP format (2,665 KB)</li>
+    </div>
+
+    <div aria-labelledby="weekly-incremental-npi-v2">
+        <h2 tabindex="0" id="weekly-incremental-npi-v2">
+            Weekly Incremental NPI Files Version 2 (V.2)
+        </h2>
+								<li tabindex='0'><a id='DDSWKLY.ZIP.D' href='./NPPES_Data_Dissemination_120726_121326_Weekly_V2.zip' aria-label='NPPES Data Dissemination V.2 - Weekly Update - 120726_121326'>NPPES Data Dissemination V.2 - Weekly Update - 120726_121326</a> - ZIP format (6.28 MB)</li>
+								<li tabindex='0'><a id='DDSWKLY.ZIP.D' href='./NPPES_Data_Dissemination_121426_122026_Weekly_V2.zip' aria-label='NPPES Data Dissemination V.2 - Weekly Update - 121426_122026'>NPPES Data Dissemination V.2 - Weekly Update - 121426_122026</a> - ZIP format (6.17 MB)</li>
+								<li tabindex='0'><a id='DDSWKLY.ZIP.D' href='./NPPES_Data_Dissemination_122126_122726_Weekly_V2.zip' aria-label='NPPES Data Dissemination V.2 - Weekly Update - 122126_122726'>NPPES Data Dissemination V.2 - Weekly Update - 122126_122726</a> - ZIP format (4.78 MB)</li>
+    </div>
+
+</div>
+            </div>
+            <a href="https://nppes.cms.hhs.gov/NppesSubscription/subscribe" aria-label="Subscribe to Data Dissemination Files updates" target="_blank">
+                <img src="images/subscribe.png" alt="Subscribe to receive Data Dissemination Files updates">
+                <p tabindex="0"><b>Subscribe to receive Data Dissemination Files related updates.</b></p>
+            </a>
+        </div>
+            
+    </div>
+
+</body>
+</html> 
