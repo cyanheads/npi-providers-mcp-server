@@ -1,15 +1,27 @@
 /**
- * @fileoverview Exercise the CMS index, nested ZIPs, workbook validation, failure causes and shared refresh.
+ * @fileoverview Exercise the CMS index, nested ZIPs, workbook validation, failure causes and shared
+ * refresh, and the weekly files read on top of the monthly report.
  * @module tests/services/nppes/deactivation-report.test
  */
+import { setImmediate } from 'node:timers/promises';
 import { strToU8, zipSync } from 'fflate';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { findDeactivation } from '@/services/nppes/deactivation-evidence.js';
 import {
   DeactivationReport,
   type DeactivationReportResult,
 } from '@/services/nppes/deactivation-report.js';
+import { parseDeactivationReport } from '@/services/nppes/deactivation-workbook.js';
+import {
+  CMS_INDEX as index,
+  monthlyArchive,
+  nppesFixture,
+  numberedNpi,
+  WEEKLY_HEADER,
+  weeklyArchive,
+  weeklyRow,
+} from '../../helpers/cms-files.js';
 
-const index = 'https://download.cms.gov/nppes/NPI_Files.html';
 const filename = 'NPPES_Deactivated_NPI_Report_121426_V2.zip';
 const html = `<a href='./${filename}'>Monthly</a>`;
 const names = [
@@ -253,4 +265,365 @@ it('distinguishes HTTP/network download failures and unreadable reports while lo
   });
   expect(warn).toHaveBeenCalledTimes(1);
   expect(warn.mock.calls[0]?.[1]).toMatchObject({ cause: 'unreadable' });
+});
+
+it('leaves the event loop turning while it reads a long monthly report (#81)', async () => {
+  const rows = Array.from({ length: 20_000 }, (_, i) => [numberedNpi(i), '12/14/2026'] as const);
+  const archive = monthlyArchive(rows);
+  let turns = 0;
+  let reading = true;
+  const counting = (async () => {
+    while (reading) {
+      await setImmediate();
+      turns++;
+    }
+  })();
+  const { dates } = await parseDeactivationReport(archive, '121426', signal);
+  reading = false;
+  await counting;
+  expect(dates.size).toBe(20_000);
+  expect(dates.get(numberedNpi(19_999))).toBe('2026-12-14');
+  // 40,000 strings and 20,000 rows, each read 4,096 to a turn.
+  expect(turns).toBeGreaterThanOrEqual(13);
+});
+
+describe('weekly files on top of the monthly report (#81)', () => {
+  const W51 = 'NPPES_Data_Dissemination_121426_122026_Weekly_V2.zip';
+  const W52 = 'NPPES_Data_Dissemination_122126_122726_Weekly_V2.zip';
+  const archives: Record<string, Buffer> = {
+    [filename]: monthlyArchive([
+      ['1407028269', '11/08/2026'],
+      ['1659123131', '12/14/2026'],
+      ['1285439166', '02/19/2025'],
+      ['1588497796', '08/28/2026'],
+    ]),
+    [W51]: weeklyArchive('20261214-20261220', nppesFixture('npidata_pfile_20261214-20261220.csv')),
+    [W52]: weeklyArchive('20261221-20261227', nppesFixture('npidata_pfile_20261221-20261227.csv')),
+  };
+  const realIndex = nppesFixture('NPI_Files.html.txt');
+  const links = (...names: string[]) =>
+    [filename, ...names].map((name) => `<a href='./${name}'>${name}</a>`).join('\n');
+
+  type Respond = (init: RequestInit) => Promise<Response>;
+  /** Serve the index and the archives, `overrides` first. Unknown files answer 404, as CMS does. */
+  function serveFiles(page = realIndex, overrides: Record<string, Respond> = {}) {
+    const mock = vi.fn(async (url: string, init: RequestInit) => {
+      const name = url.slice(url.lastIndexOf('/') + 1);
+      if (overrides[name]) return overrides[name](init);
+      if (url === index) return new Response(page);
+      const body = archives[name];
+      return body ? new Response(new Uint8Array(body)) : new Response(null, { status: 404 });
+    });
+    vi.stubGlobal('fetch', mock);
+    return mock;
+  }
+  const requested = (mock: ReturnType<typeof serveFiles>) =>
+    mock.mock.calls.map(([url]) => url.slice(url.lastIndexOf('/') + 1));
+  /** A response that never settles on its own, only with its request's abort. */
+  const stall: Respond = ({ signal: request }) =>
+    new Promise((_, reject) => {
+      request?.addEventListener('abort', () => reject(request.reason));
+    });
+
+  function ok(result: DeactivationReportResult) {
+    if (result.status !== 'ok') throw new Error(`failed: ${result.cause}`);
+    const { snapshot, weeks } = result;
+    return {
+      dated: (npi: string) => findDeactivation(npi, snapshot, weeks),
+      weeks: weeks.map((week) =>
+        week.status === 'applied'
+          ? `${week.from} to ${week.through}`
+          : `${week.from} to ${week.through}: ${week.cause}`,
+      ),
+    };
+  }
+  const BOTH = ['2026-12-14 to 2026-12-20', '2026-12-21 to 2026-12-27'];
+
+  /** Turn the event loop, where inflation runs, until `report` holds the first week. */
+  async function untilFirstWeekIsRead(report: DeactivationReport) {
+    const first = async () => {
+      const result = await report.read(signal, 0);
+      return result.status === 'ok' && result.weeks[0]?.status === 'applied';
+    };
+    while (!(await first())) await setImmediate();
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({
+      now: new Date('2026-12-28T12:00:00Z'),
+      toFake: ['Date', 'setTimeout', 'clearTimeout'],
+    });
+  });
+
+  it('applies each later week in date order and requests every file once', async () => {
+    const mock = serveFiles();
+    const report = new DeactivationReport();
+    const results = await Promise.all(Array.from({ length: 20 }, () => report.read(signal)));
+    const { dated, weeks } = ok(results[19]!);
+    expect(weeks).toEqual(BOTH);
+    expect(dated('1821795782')).toMatchObject({ on: '2026-12-21', source: 'weekly' });
+    expect(dated('1982834875')).toMatchObject({ on: '2026-12-21', source: 'weekly' });
+    expect(dated('1285439166')).toMatchObject({ on: '2026-12-15', source: 'weekly' });
+    expect(dated('1659123131')).toMatchObject({ on: '2026-12-14', source: 'monthly' });
+    expect(dated('1407028269')).toMatchObject({ on: '2026-11-08', source: 'monthly' });
+    expect(dated('1790852820')).toMatchObject({ on: '2026-12-23', source: 'weekly' });
+    // In the monthly report, then active in W51; deactivated in W51, then active in W52.
+    expect(dated('1588497796')).toBeUndefined();
+    expect(dated('1427985977')).toBeUndefined();
+    // The week that ended before the report and the monthly dissemination file are both listed.
+    expect(requested(mock)).toEqual(['NPI_Files.html', filename, W51, W52]);
+    for (const [, init] of mock.mock.calls) expect(init).toMatchObject({ redirect: 'error' });
+
+    await report.read(signal);
+    vi.setSystemTime(Date.now() + 86_399_000);
+    await report.read(signal, 0);
+    expect(mock).toHaveBeenCalledTimes(4);
+    vi.setSystemTime(Date.now() + 1_000);
+    await report.read(signal);
+    expect(mock).toHaveBeenCalledTimes(8);
+  });
+
+  it('reads out-of-order responses in date order', async () => {
+    const late = Promise.withResolvers<void>();
+    serveFiles(realIndex, {
+      [W51]: async () => {
+        await late.promise;
+        return new Response(new Uint8Array(archives[W51]!));
+      },
+      [W52]: async () => {
+        late.resolve();
+        return new Response(new Uint8Array(archives[W52]!));
+      },
+    });
+    const { dated } = ok(await new DeactivationReport().read(signal));
+    expect(dated('1427985977')).toBeUndefined();
+    expect(dated('1790852820')).toMatchObject({ on: '2026-12-23' });
+  });
+
+  it.each([
+    ['no later file', ['120726_121326_Weekly_V2']],
+    ['only V.1 and monthly files', ['122126_122726_Weekly', 'December_2026_V2']],
+    ['only a file that has not ended', ['122826_010327_Weekly_V2']],
+    ['only an impossible week', ['133226_134026_Weekly_V2']],
+  ])('requests no weekly file when the index lists %s', async (_, files) => {
+    const page = links(...files.map((file) => `NPPES_Data_Dissemination_${file}.zip`));
+    const mock = serveFiles(page);
+    const { dated, weeks } = ok(await new DeactivationReport().read(signal));
+    expect(weeks).toEqual([]);
+    expect(dated('1285439166')).toEqual({ on: '2025-02-19', source: 'monthly', unsettled: false });
+    expect(requested(mock)).toEqual(['NPI_Files.html', filename]);
+  });
+
+  it.each([
+    ['absolute', `<a href="https://download.cms.gov/nppes/${W52}">`],
+    ['bare', `<A HREF = ${W52}>`],
+    ['on another host', `<a href="https://other.test/${W52}?v=1">`],
+    ['listed twice', links(W52, W52)],
+  ])('asks CMS once for a file whose link is %s', async (_, link) => {
+    const mock = serveFiles(`${links(W51)}\n${link}`);
+    expect(ok(await new DeactivationReport().read(signal)).weeks).toEqual(BOTH);
+    expect(mock.mock.calls.map(([url]) => url).filter((url) => url.includes(W52))).toEqual([
+      `https://download.cms.gov/nppes/${W52}`,
+    ]);
+  });
+
+  it('names a week the index skips, without requesting it', async () => {
+    const mock = serveFiles(links(W52));
+    const { dated, weeks } = ok(await new DeactivationReport().read(signal));
+    expect(weeks).toEqual(['2026-12-14 to 2026-12-20: not_listed', '2026-12-21 to 2026-12-27']);
+    expect(dated('1285439166')).toEqual({ on: '2025-02-19', source: 'monthly', unsettled: true });
+    expect(dated('1821795782')).toMatchObject({ on: '2026-12-21', unsettled: false });
+    expect(requested(mock)).toEqual(['NPI_Files.html', filename, W52]);
+  });
+
+  const answer =
+    (body: ConstructorParameters<typeof Response>[0], status = 200) =>
+    async () =>
+      new Response(body, { status });
+  const brokenBody = async () =>
+    new Response(
+      new ReadableStream({
+        start: (controller) => {
+          controller.enqueue(new Uint8Array(9));
+          controller.error(new TypeError('connection reset'));
+        },
+      }),
+    );
+  const refused = async () => Promise.reject(new TypeError('refused'));
+  it.each([
+    ['HTTP 404', answer(null, 404), 'download_failed'],
+    ['HTTP 403', answer('denied', 403), 'download_failed'],
+    ['HTTP 429', answer('slow down', 429), 'download_failed'],
+    ['HTTP 503', answer('busy', 503), 'download_failed'],
+    ['a refused connection', refused, 'download_failed'],
+    ['a broken body', brokenBody, 'download_failed'],
+    ['an HTML page', answer('<html><title>Maintenance</title></html>'), 'unreadable'],
+    ['a truncated archive', answer(new Uint8Array(archives[W51]!.subarray(0, 900))), 'unreadable'],
+    ['another week’s archive', answer(new Uint8Array(archives[W52]!)), 'unreadable'],
+    ['an archive over 32 MiB', answer(new Uint8Array((32 << 20) + 1)), 'unreadable'],
+  ] as const)('loses one file to %s, then asks only for it', async (_, respond, cause) => {
+    const mock = serveFiles(realIndex, { [W51]: respond });
+    const warning = vi.fn();
+    const report = new DeactivationReport();
+    const reads = [1, 2, 3].map(() => report.read(signal, undefined, { warning }));
+    const monthly = { on: '2026-11-08', source: 'monthly' };
+    for (const result of await Promise.all(reads)) {
+      const { dated, weeks } = ok(result);
+      expect(weeks).toEqual([`2026-12-14 to 2026-12-20: ${cause}`, '2026-12-21 to 2026-12-27']);
+      expect(dated('1407028269')).toEqual({ ...monthly, unsettled: true });
+      expect(dated('1821795782')).toEqual({ on: '2026-12-21', source: 'weekly', unsettled: false });
+    }
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      'CMS weekly file could not be read.',
+      expect.objectContaining({ cause, url: `https://download.cms.gov/nppes/${W51}` }),
+    );
+    expect(requested(mock)).toEqual(['NPI_Files.html', filename, W51, W52]);
+
+    const recovered = serveFiles();
+    const { dated, weeks } = ok(await report.read(signal));
+    expect(weeks).toEqual(BOTH);
+    expect(dated('1407028269')).toEqual({ ...monthly, unsettled: false });
+    expect(requested(recovered)).toEqual([W51]);
+  });
+
+  it('makes no weekly request when the monthly report fails', async () => {
+    const mock = serveFiles(realIndex, { [filename]: answer(null, 503) });
+    expect(await new DeactivationReport().read(signal)).toEqual({
+      status: 'failed',
+      cause: 'download_failed',
+    });
+    expect(requested(mock)).toEqual(['NPI_Files.html', filename]);
+  });
+
+  it('gives the weekly set 30 seconds of its own and keeps what arrived', async () => {
+    let stopped: unknown;
+    const mock = serveFiles(realIndex, {
+      [W52]: (init) => {
+        init.signal?.addEventListener('abort', () => {
+          stopped = init.signal?.reason;
+        });
+        return stall(init);
+      },
+    });
+    const warning = vi.fn();
+    const report = new DeactivationReport();
+    const read = report.read(signal, 52_000, { warning });
+    await untilFirstWeekIsRead(report);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(stopped).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    const { dated, weeks } = ok(await read);
+    expect(weeks).toEqual(['2026-12-14 to 2026-12-20', '2026-12-21 to 2026-12-27: timeout']);
+    expect(dated('1285439166')).toEqual({ on: '2026-12-15', source: 'weekly', unsettled: true });
+    expect(dated('1821795782')).toBeUndefined();
+    expect(stopped).toBeDefined();
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      'CMS weekly file could not be read.',
+      expect.objectContaining({ cause: 'timeout' }),
+    );
+    expect(requested(mock)).toEqual(['NPI_Files.html', filename, W51, W52]);
+  });
+
+  it('gives a caller out of time what is read so far, and leaves the load to the others', async () => {
+    const late = Promise.withResolvers<Response>();
+    const mock = serveFiles(realIndex, { [W52]: () => late.promise });
+    const warning = vi.fn();
+    const report = new DeactivationReport();
+    const short = report.read(signal, 1_000, { warning });
+    const long = report.read(signal, 20_000, { warning });
+    await untilFirstWeekIsRead(report);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(ok(await short).weeks).toEqual([
+      '2026-12-14 to 2026-12-20',
+      '2026-12-21 to 2026-12-27: timeout',
+    ]);
+    late.resolve(new Response(new Uint8Array(archives[W52]!)));
+    expect(ok(await long).weeks).toEqual(BOTH);
+    expect(warning).not.toHaveBeenCalled();
+    expect(requested(mock)).toEqual(['NPI_Files.html', filename, W51, W52]);
+  });
+
+  it('sends nothing for a caller with no time left, whatever is cached', async () => {
+    const mock = serveFiles(realIndex, { [W52]: answer(null, 404) });
+    const report = new DeactivationReport();
+    await report.read(signal);
+    mock.mockClear();
+    const { dated, weeks } = ok(await report.read(signal, 0));
+    expect(weeks).toEqual(['2026-12-14 to 2026-12-20', '2026-12-21 to 2026-12-27: timeout']);
+    expect(dated('1285439166')).toMatchObject({ on: '2026-12-15' });
+    expect(mock).not.toHaveBeenCalled();
+  });
+
+  it('lets one caller cancel without touching the others, and logs nothing', async () => {
+    const late = Promise.withResolvers<Response>();
+    const mock = serveFiles(realIndex, { [W52]: () => late.promise });
+    const warning = vi.fn();
+    const report = new DeactivationReport();
+    const caller = new AbortController();
+    const reason = new DOMException('Caller cancelled', 'AbortError');
+    const leaving = report.read(caller.signal, undefined, { warning });
+    const staying = report.read(signal, undefined, { warning });
+    await untilFirstWeekIsRead(report);
+    caller.abort(reason);
+    await expect(leaving).rejects.toBe(reason);
+    late.resolve(new Response(new Uint8Array(archives[W52]!)));
+    expect(ok(await staying).weeks).toEqual(BOTH);
+    expect(warning).not.toHaveBeenCalled();
+    expect(mock).toHaveBeenCalledTimes(4);
+  });
+
+  it('stops the downloads when the last caller cancels, keeping the week already read', async () => {
+    const stopped = Promise.withResolvers<void>();
+    serveFiles(realIndex, {
+      [W52]: (init) => stall(init).finally(() => stopped.resolve()),
+    });
+    const warning = vi.fn();
+    const report = new DeactivationReport();
+    const caller = new AbortController();
+    const reason = new DOMException('Caller cancelled', 'AbortError');
+    const read = report.read(caller.signal, undefined, { warning });
+    await untilFirstWeekIsRead(report);
+    caller.abort(reason);
+    await expect(read).rejects.toBe(reason);
+    await stopped.promise;
+    expect(warning).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    const retry = serveFiles();
+    expect(ok(await report.read(signal)).weeks).toEqual(BOTH);
+    expect(requested(retry)).toEqual([W52]);
+  });
+
+  it('reads a list longer than four files, across a year end, at most four at a time', async () => {
+    vi.setSystemTime(new Date('2027-01-25T12:00:00Z'));
+    const stamps = [
+      ['121426', '122026'],
+      ['122126', '122726'],
+      ['122826', '010327'],
+      ['010427', '011027'],
+      ['011127', '011727'],
+      ['011827', '012427'],
+    ] as const;
+    const long = (stamp: string) => `20${stamp.slice(4)}${stamp.slice(0, 4)}`;
+    let open = 0;
+    let most = 0;
+    const overrides: Record<string, Respond> = {};
+    for (const [from, through] of stamps) {
+      const date = `${through.slice(0, 2)}/${through.slice(2, 4)}/20${through.slice(4)}`;
+      const row = weeklyRow('1821795782', { 'NPI Deactivation Date': date });
+      const body = weeklyArchive(`${long(from)}-${long(through)}`, `${WEEKLY_HEADER}\n${row}\n`);
+      overrides[`NPPES_Data_Dissemination_${from}_${through}_Weekly_V2.zip`] = async () => {
+        most = Math.max(most, ++open);
+        await setImmediate();
+        open--;
+        return new Response(new Uint8Array(body));
+      };
+    }
+    const mock = serveFiles(links(...Object.keys(overrides)), overrides);
+    const { dated, weeks } = ok(await new DeactivationReport().read(signal));
+    expect(weeks).toHaveLength(6);
+    expect(weeks[2]).toBe('2026-12-28 to 2027-01-03');
+    expect(dated('1821795782')).toEqual({ on: '2027-01-24', source: 'weekly', unsettled: false });
+    expect(most).toBe(4);
+    expect(mock).toHaveBeenCalledTimes(8);
+  });
 });

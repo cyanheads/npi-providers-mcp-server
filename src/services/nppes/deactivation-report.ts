@@ -1,231 +1,218 @@
 /**
- * @fileoverview Lazy process-wide cache of public CMS deactivation dates. No NPI leaves for CMS downloads.
+ * @fileoverview Lazy process-wide cache of public CMS deactivation evidence: the monthly report and
+ * the weekly files CMS lists after it. No NPI leaves for CMS downloads.
  * @module services/nppes/deactivation-report
  */
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { isoDate } from '@/utils/iso-date.js';
+import { CmsFileError, downloadCmsFile, readCmsFile } from './cms-file.js';
+import {
+  type DeactivationReportFailureCause,
+  type MonthlyReport,
+  type UnlistedDays,
+  type WeekReading,
+  weeksAfter,
+} from './deactivation-evidence.js';
 import { parseDeactivationReport } from './deactivation-workbook.js';
+import { LOAD_ABANDONED, LOAD_TIMED_OUT, type LoadLogger, SharedLoad } from './shared-load.js';
+import { parseWeeklyFile, type WeeklyFile, type WeeklyUpdate } from './weekly-file.js';
 
-const index = 'https://download.cms.gov/nppes/NPI_Files.html';
+const INDEX_URL = 'https://download.cms.gov/nppes/NPI_Files.html';
 const REFRESH_TIMEOUT_MS = 10_000;
-const REFRESH_TIMEOUT = Symbol('deactivation-report-timeout');
-const WAITERS_GONE = Symbol('deactivation-report-waiters-gone');
+/** The weekly set is about ten times the size of the report, so it has its own limit. */
+const WEEKLY_TIMEOUT_MS = 30_000;
+const CACHE_TTL_MS = 86_400_000;
+const WEEKLY_ARCHIVE_LIMIT_BYTES = 32 << 20;
+/** On CMS's schedule at most four weekly files follow a report. A longer list takes turns. */
+const WEEKLY_CONCURRENCY = 4;
 
-type Snapshot = Awaited<ReturnType<typeof parseDeactivationReport>>;
-type ReportLogger = Pick<Context['log'], 'warning'>;
-
-/** Why a monthly CMS deactivation report read could not return a snapshot. */
-export type DeactivationReportFailureCause = 'timeout' | 'download_failed' | 'unreadable';
-
-/** Result of consulting the monthly CMS deactivation report cache. */
+/** Result of consulting the CMS deactivation evidence. Without the monthly report there is none. */
 export type DeactivationReportResult =
-  | { status: 'ok'; snapshot: Snapshot }
-  | { status: 'failed'; cause: DeactivationReportFailureCause };
+  | { snapshot: MonthlyReport; status: 'ok'; weeks: WeekReading[] }
+  | { cause: DeactivationReportFailureCause; status: 'failed' };
 
-class DeactivationReportError extends Error {
-  readonly failureCause: DeactivationReportFailureCause;
-  readonly httpStatus: number | undefined;
-  readonly url: string;
-
-  constructor(
-    failureCause: DeactivationReportFailureCause,
-    message: string,
-    options: { url: string; httpStatus?: number; cause?: unknown },
-  ) {
-    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
-    this.failureCause = failureCause;
-    this.httpStatus = options.httpStatus;
-    this.url = options.url;
-  }
+interface WeeklyLoad {
+  /** Files this load gave up on. A later load asks for them again. */
+  failures: Map<string, DeactivationReportFailureCause>;
+  shared: SharedLoad<void>;
 }
 
-async function download(url: string, limitBytes: number, signal: AbortSignal) {
-  let response: Response;
-  try {
-    response = await fetch(url, { redirect: 'error', signal });
-  } catch (cause) {
-    if (signal.aborted) throw signal.reason;
-    throw new DeactivationReportError('download_failed', 'CMS report download failed.', {
-      url,
-      cause,
-    });
-  }
-  if (response.status !== 200 || !response.body) {
-    await response.body?.cancel().catch(() => {});
-    throw new DeactivationReportError(
-      'download_failed',
-      `CMS report download failed with HTTP ${response.status}.`,
-      { url, httpStatus: response.status },
-    );
-  }
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for await (const chunk of response.body) {
-      size += chunk.byteLength;
-      if (size > limitBytes) {
-        await response.body.cancel().catch(() => {});
-        throw new DeactivationReportError('unreadable', 'CMS report download exceeds size limit.', {
-          url,
-        });
-      }
-      chunks.push(chunk);
-    }
-  } catch (cause) {
-    if (cause instanceof DeactivationReportError) throw cause;
-    if (signal.aborted) throw signal.reason;
-    throw new DeactivationReportError('download_failed', 'CMS report download stream failed.', {
-      url,
-      cause,
-    });
-  }
-  return Buffer.concat(chunks, size);
+/** Everything read from one fetch of the index, kept until the monthly report expires. */
+interface Evidence {
+  expiresAtMs: number;
+  snapshot: MonthlyReport;
+  /** Weekly files read so far, by file name. */
+  updates: Map<string, WeeklyUpdate>;
+  weeklyLoad?: WeeklyLoad;
+  weeks: (WeeklyFile | UnlistedDays)[];
 }
 
-async function load(signal: AbortSignal) {
-  const html = (await download(index, 1 << 20, signal)).toString('utf8');
+/** Name why a load failed and log it once, unless it only stopped because every caller had left. */
+function recordFailure(
+  message: string,
+  error: unknown,
+  limitMs: number,
+  signal: AbortSignal,
+  log: LoadLogger,
+): DeactivationReportFailureCause {
+  if (signal.reason === LOAD_ABANDONED) return 'timeout';
+  if (signal.reason === LOAD_TIMED_OUT) {
+    log.warning(message, { cause: 'timeout', detail: `Timed out after ${limitMs} ms.` });
+    return 'timeout';
+  }
+  const cause = error instanceof CmsFileError ? error.failureCause : 'unreadable';
+  log.warning(message, {
+    cause,
+    detail: error instanceof Error ? error.message : String(error),
+    ...(error instanceof CmsFileError ? { url: error.url } : {}),
+    ...(error instanceof CmsFileError && error.httpStatus !== undefined
+      ? { httpStatus: error.httpStatus }
+      : {}),
+  });
+  return cause;
+}
+
+/** The ISO date of the `MMDDYY` stamp in a CMS file name. */
+function dateFromStamp(stamp: string): string | undefined {
+  return isoDate(`20${stamp.slice(4)}`, stamp.slice(0, 2), stamp.slice(2, 4));
+}
+
+/**
+ * The V.2 weekly files the index names, wherever and however it links them. Each is requested by
+ * name from CMS's own directory, so a link in a new form is still read or reported missing.
+ */
+function listWeeklyFiles(html: string): WeeklyFile[] {
+  const files = new Map<string, WeeklyFile>();
+  for (const [name, first = '', last = ''] of html.matchAll(
+    /NPPES_Data_Dissemination_(\d{6})_(\d{6})_Weekly_V2\.zip/g,
+  )) {
+    const from = dateFromStamp(first);
+    const through = dateFromStamp(last);
+    if (from && through) files.set(name, { from, name, through });
+  }
+  return [...files.values()];
+}
+
+async function loadEvidence(signal: AbortSignal): Promise<Evidence> {
+  const html = (await downloadCmsFile(INDEX_URL, 1 << 20, signal)).toString('utf8');
   const link = /\bhref=['"]\.\/(NPPES_Deactivated_NPI_Report_(\d{6})_V2\.zip)['"]/.exec(html);
-  if (!link?.[1] || !link[2]) {
-    throw new DeactivationReportError('unreadable', 'CMS V.2 report missing from index.', {
-      url: index,
+  const [, name, stamp] = link ?? [];
+  if (!name || !stamp) {
+    throw new CmsFileError('unreadable', 'CMS V.2 report missing from index.', { url: INDEX_URL });
+  }
+  const url = new URL(name, INDEX_URL).href;
+  const archive = await downloadCmsFile(url, 16 << 20, signal);
+  const snapshot = await readCmsFile(url, signal, () =>
+    parseDeactivationReport(archive, stamp, signal),
+  );
+  signal.throwIfAborted();
+  const today = new Date().toISOString().slice(0, 10);
+  return {
+    expiresAtMs: Date.now() + CACHE_TTL_MS,
+    snapshot,
+    updates: new Map(),
+    weeks: weeksAfter(snapshot.asOf, listWeeklyFiles(html), today),
+  };
+}
+
+/** Read `files` into `evidence`, each on its own: one that fails leaves the rest in place. */
+function startWeeklyLoad(evidence: Evidence, files: readonly WeeklyFile[]): WeeklyLoad {
+  const failures: WeeklyLoad['failures'] = new Map();
+  const queue = [...files];
+  const readInTurn = async (signal: AbortSignal, log: LoadLogger) => {
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      const file = next;
+      const url = new URL(file.name, INDEX_URL).href;
+      try {
+        const archive = await downloadCmsFile(url, WEEKLY_ARCHIVE_LIMIT_BYTES, signal);
+        const update = await readCmsFile(url, signal, () => parseWeeklyFile(archive, file, signal));
+        evidence.updates.set(file.name, update);
+      } catch (error) {
+        const message = 'CMS weekly file could not be read.';
+        failures.set(file.name, recordFailure(message, error, WEEKLY_TIMEOUT_MS, signal, log));
+      }
+    }
+  };
+  const shared = new SharedLoad<void>(WEEKLY_TIMEOUT_MS, async (signal, log) => {
+    const readers = Math.min(WEEKLY_CONCURRENCY, files.length);
+    await Promise.all(Array.from({ length: readers }, () => readInTurn(signal, log)));
+  });
+  return { failures, shared };
+}
+
+/** Every week after the report, waiting up to `waitMs` for those not read yet. */
+async function readWeeks(
+  evidence: Evidence,
+  signal: AbortSignal,
+  waitMs: number | undefined,
+  log: LoadLogger | undefined,
+): Promise<WeekReading[]> {
+  const unread = evidence.weeks.filter(
+    (week): week is WeeklyFile => week.name !== undefined && !evidence.updates.has(week.name),
+  );
+  let failures: WeeklyLoad['failures'] | undefined;
+  if (unread.length > 0 && (waitMs === undefined || waitMs > 0)) {
+    if (!evidence.weeklyLoad?.shared.joinable) {
+      evidence.weeklyLoad = startWeeklyLoad(evidence, unread);
+    }
+    failures = evidence.weeklyLoad.failures;
+    await evidence.weeklyLoad.shared.wait(signal, waitMs, log);
+  }
+  return evidence.weeks.map(({ from, name, through }): WeekReading => {
+    if (name === undefined) return { status: 'missing', from, through, cause: 'not_listed' };
+    const update = evidence.updates.get(name);
+    return update
+      ? { status: 'applied', from, through, update }
+      : { status: 'missing', from, through, cause: failures?.get(name) ?? 'timeout' };
+  });
+}
+
+/** Concurrent misses share each load. A failed one is never cached, so the next miss retries it. */
+export class DeactivationReport {
+  private evidence?: Evidence;
+  private refresh?: SharedLoad<Evidence | DeactivationReportFailureCause>;
+
+  private startRefresh(): SharedLoad<Evidence | DeactivationReportFailureCause> {
+    return new SharedLoad(REFRESH_TIMEOUT_MS, async (signal, log) => {
+      try {
+        const evidence = await loadEvidence(signal);
+        this.evidence = evidence;
+        return evidence;
+      } catch (error) {
+        const message = 'CMS deactivation report refresh failed.';
+        return recordFailure(message, error, REFRESH_TIMEOUT_MS, signal, log);
+      }
     });
   }
-  const archiveUrl = new URL(link[1], index).href;
-  const archive = await download(archiveUrl, 16 << 20, signal);
-  signal.throwIfAborted();
-  try {
-    return await parseDeactivationReport(archive, link[2], signal);
-  } catch (cause) {
-    if (signal.aborted) throw signal.reason;
-    throw new DeactivationReportError(
-      'unreadable',
-      cause instanceof Error ? cause.message : String(cause),
-      { url: archiveUrl, cause },
-    );
-  }
-}
 
-interface PendingRefresh {
-  controller: AbortController;
-  fallbackLog: ReportLogger | undefined;
-  loggers: Set<ReportLogger>;
-  promise: Promise<DeactivationReportResult>;
-  waiters: number;
-}
-
-/** The last departing waiter owns cancellation. A failed refresh never displaces a retry. */
-export class DeactivationReport {
-  private cached?: { snapshot: Snapshot; expiresAtMs: number };
-  private pending: PendingRefresh | undefined;
-
-  private refresh(initialLog: ReportLogger | undefined): PendingRefresh {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(REFRESH_TIMEOUT), REFRESH_TIMEOUT_MS);
-    const state: PendingRefresh = {
-      controller,
-      fallbackLog: initialLog,
-      loggers: new Set(),
-      promise: Promise.resolve({ status: 'failed', cause: 'timeout' }),
-      waiters: 0,
-    };
-
-    const logFailure = (
-      cause: DeactivationReportFailureCause,
-      detail: string,
-      extra?: { httpStatus?: number; url?: string },
-    ) => {
-      const log = state.loggers.values().next().value ?? state.fallbackLog;
-      log?.warning('CMS deactivation report refresh failed.', {
-        cause,
-        detail,
-        ...(extra?.httpStatus !== undefined ? { httpStatus: extra.httpStatus } : {}),
-        ...(extra?.url ? { url: extra.url } : {}),
-      });
-    };
-
-    state.promise = load(controller.signal)
-      .then(
-        (snapshot): DeactivationReportResult => {
-          if (controller.signal.aborted) {
-            if (controller.signal.reason === REFRESH_TIMEOUT) {
-              logFailure(
-                'timeout',
-                `CMS deactivation report refresh timed out after ${REFRESH_TIMEOUT_MS} ms.`,
-              );
-            }
-            return { status: 'failed', cause: 'timeout' };
-          }
-          this.cached = { snapshot, expiresAtMs: Date.now() + 86_400_000 };
-          return { status: 'ok', snapshot };
-        },
-        (error: unknown): DeactivationReportResult => {
-          if (controller.signal.reason === WAITERS_GONE) {
-            return { status: 'failed', cause: 'timeout' };
-          }
-          if (controller.signal.reason === REFRESH_TIMEOUT || error === REFRESH_TIMEOUT) {
-            logFailure(
-              'timeout',
-              `CMS deactivation report refresh timed out after ${REFRESH_TIMEOUT_MS} ms.`,
-            );
-            return { status: 'failed', cause: 'timeout' };
-          }
-          if (error instanceof DeactivationReportError) {
-            logFailure(error.failureCause, error.message, {
-              ...(error.httpStatus !== undefined ? { httpStatus: error.httpStatus } : {}),
-              url: error.url,
-            });
-            return { status: 'failed', cause: error.failureCause };
-          }
-          const detail = error instanceof Error ? error.message : String(error);
-          logFailure('unreadable', detail);
-          return { status: 'failed', cause: 'unreadable' };
-        },
-      )
-      .finally(() => {
-        clearTimeout(timer);
-        if (this.pending === state) this.pending = undefined;
-      });
-
-    return state;
+  private async readEvidence(
+    signal: AbortSignal,
+    waitMs: number | undefined,
+    log: LoadLogger | undefined,
+  ): Promise<Evidence | DeactivationReportFailureCause> {
+    if (this.evidence && this.evidence.expiresAtMs > Date.now()) return this.evidence;
+    if (waitMs !== undefined && waitMs <= 0) return 'timeout';
+    if (!this.refresh?.joinable) this.refresh = this.startRefresh();
+    return (await this.refresh.wait(signal, waitMs, log)) ?? 'timeout';
   }
 
-  /** A caller with no time left can still use cached evidence. Cancellation rejects independently. */
+  /**
+   * The monthly report with every later weekly file, within `waitMs` for both. A caller with no
+   * time left still gets what is cached. A week that could not be read is named in `weeks` while
+   * the rest apply. Cancellation rejects independently of other callers.
+   */
   async read(
     signal: AbortSignal,
     waitMs?: number,
-    log?: ReportLogger,
+    log?: LoadLogger,
   ): Promise<DeactivationReportResult> {
+    const deadlineMs = waitMs === undefined ? undefined : Date.now() + waitMs;
+    const remainingMs = () => (deadlineMs === undefined ? undefined : deadlineMs - Date.now());
     signal.throwIfAborted();
-    if (this.cached && this.cached.expiresAtMs > Date.now()) {
-      return { status: 'ok', snapshot: this.cached.snapshot };
-    }
-    if (waitMs !== undefined && waitMs <= 0) {
-      return { status: 'failed', cause: 'timeout' };
-    }
-    this.pending ??= this.refresh(log);
-    const pending = this.pending;
-    if (log) {
-      pending.fallbackLog ??= log;
-      pending.loggers.add(log);
-    }
-    pending.waiters++;
-    const stop = Promise.withResolvers<DeactivationReportResult>();
-    const abort = () => stop.reject(signal.reason);
-    const timer =
-      waitMs === undefined
-        ? undefined
-        : setTimeout(() => stop.resolve({ status: 'failed', cause: 'timeout' }), waitMs);
-    signal.addEventListener('abort', abort, { once: true });
-    try {
-      return await Promise.race([pending.promise, stop.promise]);
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', abort);
-      if (log) pending.loggers.delete(log);
-      if (--pending.waiters === 0 && this.pending === pending) {
-        this.pending = undefined;
-        pending.controller.abort(WAITERS_GONE);
-      }
-    }
+    const evidence = await this.readEvidence(signal, remainingMs(), log);
+    if (typeof evidence === 'string') return { status: 'failed', cause: evidence };
+    signal.throwIfAborted();
+    const weeks = await readWeeks(evidence, signal, remainingMs(), log);
+    return { status: 'ok', snapshot: evidence.snapshot, weeks };
   }
 }
 

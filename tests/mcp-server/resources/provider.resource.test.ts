@@ -263,6 +263,97 @@ describe('providerResource', () => {
     expect((settled as { error: McpError }).error.data?.reason).not.toBe('no_record');
   });
 
+  it.each([
+    ['fills a description', { code: '2086S0129X', desc: null }, true],
+    ['fills none', { code: '208600000X', desc: 'Surgery' }, false],
+    ['lacks the code', { code: '207RX9999X', desc: null }, false],
+  ])(
+    'names the bundled release at the root only when NUCC text shows: it %s (#82)',
+    async (_, taxonomy, present) => {
+      stub([
+        {
+          number: '1073637286',
+          enumeration_type: 'NPI-1',
+          basic: { first_name: 'VASCULAR', last_name: 'SURGEON', status: 'A' },
+          taxonomies: [
+            {
+              code: '207RC0000X',
+              desc: 'Internal Medicine, Cardiovascular Disease',
+              primary: true,
+            },
+            { ...taxonomy, primary: false },
+          ],
+        },
+      ]);
+      const record = await providerResource.handler(
+        providerResource.params!.parse({ npi: '1073637286' }),
+        ctx(),
+      );
+      const { nuccRelease, ...rest } = record as Record<string, unknown>;
+      expect(nuccRelease).toEqual(present ? { version: '26.1', published: '2026-07' } : undefined);
+      expect('nuccRelease' in (record as object)).toBe(present);
+      expect(JSON.stringify(rest)).not.toContain('nuccRelease');
+      expect(rest).toMatchObject({ npi: '1073637286', name: 'VASCULAR SURGEON' });
+    },
+  );
+
+  it('returns the parent an organization reports (#79)', async () => {
+    stub([
+      {
+        number: '1043229594',
+        enumeration_type: 'NPI-2',
+        basic: {
+          organization_name: 'BECKLEY TREATMENT CENTER, LLC',
+          organizational_subpart: 'YES',
+          parent_organization_legal_business_name: 'ACADIA HEALTHCARE COMPANY, INC.',
+          status: 'A',
+        },
+      },
+    ]);
+    const record = await providerResource.handler(
+      providerResource.params!.parse({ npi: '1043229594' }),
+      ctx(),
+    );
+    expect(record).toMatchObject({
+      organizationalSubpart: 'YES',
+      parentOrganizationLegalBusinessName: 'ACADIA HEALTHCARE COMPANY, INC.',
+    });
+  });
+
+  it('returns the complete practice list, with no page of its own (#78)', async () => {
+    const streets = Array.from({ length: 187 }, (_, i) => `${i % 10 === 9 ? i : i + 1} CLINIC WAY`);
+    stub([
+      {
+        number: '1265929723',
+        enumeration_type: 'NPI-2',
+        basic: { organization_name: 'EXAMPLE ONCOLOGY', status: 'A' },
+        practiceLocations: streets.map((address_1) => ({
+          address_purpose: 'LOCATION',
+          address_1,
+        })),
+      },
+    ]);
+    const record = await providerResource.handler(
+      providerResource.params!.parse({ npi: '1265929723' }),
+      ctx(),
+    );
+    expect(record).toMatchObject({
+      practiceLocations: streets.map((line1) => ({ purpose: 'LOCATION', line1 })),
+    });
+    expect(record).not.toHaveProperty('practiceLocationsPage');
+  });
+
+  it('sends a registry miss to the tool that reads both CMS files, and reads none itself (#81)', async () => {
+    stub([]);
+    const error = await readResourceError('npi://provider/1821795782');
+    expect(error.data?.recovery?.hint).toBe(
+      'Verify the NPI by searching by name with npi_search_providers. Use npi_get_provider to check the monthly and weekly CMS files for a deactivation date.',
+    );
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).hostname)).toEqual([
+      'npiregistry.cms.hhs.gov',
+    ]);
+  });
+
   it('decodes a null-desc taxonomy from NUCC, marked, and keeps a served one verbatim (#43)', async () => {
     stub([
       {

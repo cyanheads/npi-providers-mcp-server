@@ -90,6 +90,10 @@ describe('public MCP surface', () => {
       taxonomyResource.params!.parse({ code: '207RC0000X' }),
       createMockContext({ errors: taxonomyResource.errors }),
     );
-    expect(result).toMatchObject({ code: '207RC0000X', specialization: 'Cardiovascular Disease' });
+    expect(result).toMatchObject({
+      code: '207RC0000X',
+      specialization: 'Cardiovascular Disease',
+      nuccRelease: { version: '26.1', published: '2026-07' },
+    });
   });
 });

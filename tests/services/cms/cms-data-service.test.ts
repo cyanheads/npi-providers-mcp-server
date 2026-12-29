@@ -22,6 +22,12 @@ import {
   initCmsDataService,
 } from '@/services/cms/cms-data-service.js';
 import { CMS_DATASET_IDS, type CmsDatasetKey } from '@/services/cms/types.js';
+import {
+  ADDITIONAL_NPI_ROWS,
+  companionCsv,
+  companionResponse,
+  isCompanionUrl,
+} from '../../helpers/cms-additional-npis.js';
 
 const FIXTURES_DIR = resolve(import.meta.dirname, '../../fixtures/cms');
 
@@ -55,13 +61,32 @@ const REASSIGNMENTS_ID = 'e1f1fa9a-d6b4-417e-948a-c72dead8a41c';
 
 const TEST_BASE_URL = 'https://cms.test/data-api/v1';
 
+/** NPI 1912261025's one group affiliation, without the organization NPI the PPE join adds. */
+const SCRIPPS_AFFILIATION = {
+  enrollmentId: 'O20031124000822',
+  name: 'Scripps Health',
+  state: 'CA',
+  reassignments: 1826,
+  revalidationDue: 'TBD',
+  individualEnrollments: [{ enrollmentId: 'I20240506003582', revalidationDue: 'TBD' }],
+};
+
+/** PPE's `/dataset-resources` response with its companion file listed under a label of `name`. */
+function ppeReply(name: string): Response {
+  const { data } = datasetResources.enrollments as { data: { name: string }[] };
+  const companion = data.find((entry) => entry.name.startsWith('Additional NPIs'));
+  return new Response(JSON.stringify({ data: [{ name }, companion] }), { status: 200 });
+}
+
 interface StubCmsOptions {
+  /** Answers a companion file's request in place of the recorded file. */
+  companion?: (init: RequestInit | undefined) => Response | Promise<Response>;
   dataByDataset?: Partial<Record<string, Record<string, unknown>[] | (() => Response)>>;
   resourcesByDataset?: Partial<Record<string, unknown | (() => Response)>>;
 }
 
 /**
- * Stub global fetch for CMS data and dataset-resources endpoints.
+ * Stub global fetch for CMS data and dataset-resources endpoints and the companion files.
  * Filters fixture rows by the requested IN values (just as CMS does) unless a custom
  * Response factory is provided for that dataset.
  */
@@ -93,11 +118,16 @@ function stubCms(options: StubCmsOptions = {}) {
     [REASSIGNMENTS_ID]: datasetResources.reassignments,
   };
 
+  const companionCalls: string[] = [];
   const dataCalls: string[] = [];
   const metadataCalls: string[] = [];
 
-  const fetchSpy = vi.fn(async (input: string | URL) => {
+  const fetchSpy = vi.fn(async (input: string | URL, init?: RequestInit) => {
     const url = new URL(String(input));
+    if (isCompanionUrl(url)) {
+      companionCalls.push(url.pathname.split('/').at(-1) as string);
+      return options.companion?.(init) ?? (companionResponse(url) as Response);
+    }
     const resourceMatch = /\/dataset-resources\/([^/]+)$/.exec(url.pathname);
     if (resourceMatch?.[1]) {
       const id = decodeURIComponent(resourceMatch[1]);
@@ -137,7 +167,7 @@ function stubCms(options: StubCmsOptions = {}) {
   });
 
   vi.stubGlobal('fetch', fetchSpy);
-  return { fetchSpy, dataCalls, metadataCalls };
+  return { fetchSpy, companionCalls, dataCalls, metadataCalls };
 }
 
 afterEach(() => {
@@ -386,51 +416,6 @@ describe('CmsDataService queryByColumnValues', () => {
       ),
     ).rejects.toThrow(/deadline|budget|timed out/i);
     expect(fetchSpy).not.toHaveBeenCalled();
-  });
-});
-
-describe('CmsDataService release-label BoundedCache', () => {
-  it('caches /dataset-resources/{id} -> data[0].name for 6 hours and makes 0 warm requests', async () => {
-    let now = 1_700_000_000_000;
-    const { metadataCalls } = stubCms();
-    const service = new CmsDataService(TEST_BASE_URL, 5000, { now: () => now });
-    const ctx = createMockContext();
-
-    const first = await service.getReleaseLabel(CMS_DATASET_IDS.enrollments, ctx);
-    expect(first).toBe('Medicare FFS Public Provider Enrollment Q4 2026');
-    expect(metadataCalls).toEqual([CMS_DATASET_IDS.enrollments]);
-
-    // Warm hit 1 hour later -> 0 HTTP requests.
-    now += 60 * 60 * 1000;
-    const second = await service.getReleaseLabel(CMS_DATASET_IDS.enrollments, ctx);
-    expect(second).toBe('Medicare FFS Public Provider Enrollment Q4 2026');
-    expect(metadataCalls).toHaveLength(1);
-
-    // Expired after 6 hours -> re-fetches.
-    now += 5 * 60 * 60 * 1000 + 1;
-    const third = await service.getReleaseLabel(CMS_DATASET_IDS.enrollments, ctx);
-    expect(third).toBe('Medicare FFS Public Provider Enrollment Q4 2026');
-    expect(metadataCalls).toHaveLength(2);
-  });
-
-  it('returns undefined gracefully on metadata failure and does not cache the failure', async () => {
-    let fail = true;
-    stubCms({
-      resourcesByDataset: {
-        [CMS_DATASET_IDS.optOuts]: () =>
-          fail
-            ? new Response('not found', { status: 404 })
-            : new Response(JSON.stringify(datasetResources.optOuts), { status: 200 }),
-      },
-    });
-    const service = new CmsDataService(TEST_BASE_URL, 5000);
-    const ctx = createMockContext();
-
-    expect(await service.getReleaseLabel(CMS_DATASET_IDS.optOuts, ctx)).toBeUndefined();
-    fail = false;
-    expect(await service.getReleaseLabel(CMS_DATASET_IDS.optOuts, ctx)).toBe(
-      'Opt Out Affidavits Oct 2026',
-    );
   });
 });
 
@@ -811,34 +796,62 @@ describe('CmsDataService fetchGroupsBatch (#68)', () => {
     });
 
     // Spokane clinician -> Scripps Health CA
-    expect(res.byNpi.get('1912261025')).toEqual([
-      { npi: '1275899072', name: 'Scripps Health', state: 'CA', reassignments: 1826 },
-    ]);
+    expect(res.byNpi.get('1912261025')).toEqual([{ npi: '1275899072', ...SCRIPPS_AFFILIATION }]);
 
     // Multi-group clinician preserves all 3 distinct groups
     expect(res.byNpi.get('1124482716')).toEqual([
       {
         npi: '1396810701',
+        enrollmentId: 'O20031112000454',
         name: 'Kaiser Foundation Health Plan Of Washington',
         state: 'WA',
         reassignments: 3130,
+        revalidationDue: 'TBD',
+        individualEnrollments: [{ enrollmentId: 'I20211012003538', revalidationDue: 'TBD' }],
       },
-      { npi: '1811941172', name: 'Sanford Bismarck', state: 'ND', reassignments: 853 },
+      {
+        npi: '1811941172',
+        enrollmentId: 'O20031105000403',
+        name: 'Sanford Bismarck',
+        state: 'ND',
+        reassignments: 853,
+        revalidationDue: 'TBD',
+        individualEnrollments: [{ enrollmentId: 'I20260825003352', revalidationDue: 'TBD' }],
+      },
       {
         npi: '1194099390',
+        enrollmentId: 'O20040311001453',
         name: 'Providence Health & Services Washington',
         state: 'WA',
         reassignments: 996,
+        revalidationDue: 'TBD',
+        individualEnrollments: [{ enrollmentId: 'I20211012003538', revalidationDue: 'TBD' }],
       },
     ]);
 
-    // Duplicate Individual Enrollment IDs under ONE Group Enrollment ID -> 1 entry
+    // Two Individual Enrollment IDs under ONE Group Enrollment ID -> 1 entry listing both
     expect(res.byNpi.get('1588058879')).toEqual([
       {
         npi: '1194099390',
+        enrollmentId: 'O20200824003406',
         name: 'Providence Health & Services Washington',
         state: 'GA',
         reassignments: 2,
+        revalidationDue: '2026-02-28',
+        individualEnrollments: [
+          {
+            enrollmentId: 'I20260303003644',
+            revalidationDue: 'TBD',
+            state: 'GA',
+            specialty: 'Internal Medicine',
+          },
+          {
+            enrollmentId: 'I20200603000768',
+            revalidationDue: 'TBD',
+            state: 'GA',
+            specialty: 'Infectious Disease',
+          },
+        ],
       },
     ]);
 
@@ -846,21 +859,30 @@ describe('CmsDataService fetchGroupsBatch (#68)', () => {
     expect(res.byNpi.get('1588848428')).toEqual([
       {
         npi: '1194099390',
+        enrollmentId: 'O20151222000687',
         name: 'Providence Health & Services Washington',
         state: 'MT',
         reassignments: 7,
+        revalidationDue: '2024-03-31',
+        individualEnrollments: [{ enrollmentId: 'I20160401001358', revalidationDue: 'TBD' }],
       },
       {
         npi: '1194099390',
+        enrollmentId: 'O20151217001381',
         name: 'Providence Health & Services Washington',
         state: 'ID',
         reassignments: 11,
+        revalidationDue: '2024-02-29',
+        individualEnrollments: [{ enrollmentId: 'I20180312002101', revalidationDue: 'TBD' }],
       },
       {
         npi: '1194099390',
+        enrollmentId: 'O20040311001453',
         name: 'Providence Health & Services Washington',
         state: 'WA',
         reassignments: 996,
+        revalidationDue: 'TBD',
+        individualEnrollments: [{ enrollmentId: 'I20130905000157', revalidationDue: 'TBD' }],
       },
     ]);
 
@@ -899,8 +921,15 @@ describe('CmsDataService fetchGroupsBatch (#68)', () => {
     expect(res.reassignmentFailed).toBe(false);
     expect(res.ppeJoinFailed).toBe(false);
     expect(res.byNpi.get('1689019911')).toEqual([
-      { name: 'Companian Care Medical Group Pa', state: 'FL', reassignments: 1 },
-      { name: 'Sparse Practice' },
+      {
+        enrollmentId: 'O20261001000035',
+        name: 'Companian Care Medical Group Pa',
+        state: 'FL',
+        reassignments: 1,
+        revalidationDue: 'TBD',
+        individualEnrollments: [{ enrollmentId: 'I20260326000594', revalidationDue: 'TBD' }],
+      },
+      { enrollmentId: 'O20261001000099', name: 'Sparse Practice' },
     ]);
     expect(res.byNpi.get('1689019911')?.[0]).not.toHaveProperty('npi');
     expect(res.byNpi.get('1689019911')?.[1]).not.toHaveProperty('reassignments');
@@ -946,8 +975,24 @@ describe('CmsDataService fetchGroupsBatch (#68)', () => {
     });
     expect(queriedPpeIds).toEqual([['O20181004002759']]);
     expect(partial.byNpi.get('1780754671')).toEqual([
-      { npi: '1558408104', name: 'Arthritis Northwest Pllc', state: 'WA', reassignments: 14 },
-      { npi: '1407335367', name: 'Beacon Cancer Care Pllc', state: 'ID', reassignments: 31 },
+      {
+        npi: '1558408104',
+        enrollmentId: 'O20040317000253',
+        name: 'Arthritis Northwest Pllc',
+        state: 'WA',
+        reassignments: 14,
+        revalidationDue: 'TBD',
+        individualEnrollments: [{ enrollmentId: 'I20100416000609', revalidationDue: 'TBD' }],
+      },
+      {
+        npi: '1407335367',
+        enrollmentId: 'O20181004002759',
+        name: 'Beacon Cancer Care Pllc',
+        state: 'ID',
+        reassignments: 31,
+        revalidationDue: '2024-10-31',
+        individualEnrollments: [{ enrollmentId: 'I20260702003687', revalidationDue: 'TBD' }],
+      },
     ]);
   });
 
@@ -989,9 +1034,7 @@ describe('CmsDataService fetchGroupsBatch (#68)', () => {
     );
     expect(failedPpe.reassignmentFailed).toBe(false);
     expect(failedPpe.ppeJoinFailed).toBe(true);
-    expect(failedPpe.byNpi.get('1912261025')).toEqual([
-      { name: 'Scripps Health', state: 'CA', reassignments: 1826 },
-    ]);
+    expect(failedPpe.byNpi.get('1912261025')).toEqual([SCRIPPS_AFFILIATION]);
     expect(failedPpe.cmsReleases).toEqual({
       reassignments: 'Revalidation Clinic Group Practice Reassignment Dec 2026',
     });
@@ -1072,9 +1115,7 @@ describe('CmsDataService fetchGroupsBatch (#68)', () => {
     expect(medicare.failedDatasets).toEqual(['optOuts']);
     expect(groups.reassignmentFailed).toBe(false);
     expect(groups.ppeJoinFailed).toBe(false);
-    expect(groups.byNpi.get('1912261025')).toEqual([
-      { npi: '1275899072', name: 'Scripps Health', state: 'CA', reassignments: 1826 },
-    ]);
+    expect(groups.byNpi.get('1912261025')).toEqual([{ npi: '1275899072', ...SCRIPPS_AFFILIATION }]);
     // Exactly 1 PPE data call total (no second ENRLMT_ID call because 1275899072 was in the batch!)
     expect(dataCalls.filter((id) => id === CMS_DATASET_IDS.enrollments)).toHaveLength(1);
   });
@@ -1128,6 +1169,7 @@ describe('CmsDataService fetchGroupRoster (#68)', () => {
       name: 'Austin Brekke',
       specialty: 'Nurse Practitioner',
       state: 'WA',
+      individualEnrollments: [{ enrollmentId: 'I20220824000157', revalidationDue: 'TBD' }],
     });
     expect(dataCalls).toEqual([CMS_DATASET_IDS.enrollments, REASSIGNMENTS_ID]);
     expect(metadataCalls).toEqual([CMS_DATASET_IDS.enrollments, REASSIGNMENTS_ID]);
@@ -1174,7 +1216,13 @@ describe('CmsDataService fetchGroupRoster (#68)', () => {
     expect(res.rawRowCount).toBe(9);
     expect(res.clinicians).toHaveLength(6);
     // Blank last/first sorts first, falls back to "NPI <npi>", omits blank specialty & state
-    expect(res.clinicians[0]).toEqual({ npi: '1999999999', name: 'NPI 1999999999' });
+    expect(res.clinicians[0]).toEqual({
+      npi: '1999999999',
+      name: 'NPI 1999999999',
+      individualEnrollments: [
+        { enrollmentId: 'I20250101000001', groupEnrollmentIds: ['O20040311001453'] },
+      ],
+    });
     // Deterministic ordering by (lastUpper, firstUpper, npi, groupEnrollmentId, individualEnrollmentId)
     expect(res.clinicians.map((c) => c.name)).toEqual([
       'NPI 1999999999',
@@ -1190,6 +1238,29 @@ describe('CmsDataService fetchGroupRoster (#68)', () => {
       name: 'Juan Mejia',
       specialty: 'General Surgery',
       state: 'WA',
+      individualEnrollments: [
+        {
+          enrollmentId: 'I20130905000157',
+          revalidationDue: 'TBD',
+          state: 'WA',
+          specialty: 'General Surgery',
+          groupEnrollmentIds: ['O20040311001453'],
+        },
+        {
+          enrollmentId: 'I20180312002101',
+          revalidationDue: 'TBD',
+          state: 'ID',
+          specialty: 'General Surgery',
+          groupEnrollmentIds: ['O20151217001381'],
+        },
+        {
+          enrollmentId: 'I20160401001358',
+          revalidationDue: 'TBD',
+          state: 'MT',
+          specialty: 'General Surgery',
+          groupEnrollmentIds: ['O20151222000687'],
+        },
+      ],
     });
     // Vidhya Sabapathy: I20200603000768 (Infectious Disease) sorts ahead of I20260303003644 (Internal Medicine)
     expect(res.clinicians[5]).toEqual({
@@ -1197,6 +1268,22 @@ describe('CmsDataService fetchGroupRoster (#68)', () => {
       name: 'Vidhya Sabapathy',
       specialty: 'Infectious Disease',
       state: 'GA',
+      individualEnrollments: [
+        {
+          enrollmentId: 'I20200603000768',
+          revalidationDue: 'TBD',
+          state: 'GA',
+          specialty: 'Infectious Disease',
+          groupEnrollmentIds: ['O20200824003406'],
+        },
+        {
+          enrollmentId: 'I20260303003644',
+          revalidationDue: 'TBD',
+          state: 'GA',
+          specialty: 'Internal Medicine',
+          groupEnrollmentIds: ['O20200824003406'],
+        },
+      ],
     });
   });
 
@@ -1482,13 +1569,10 @@ describe('CmsDataService fetchGroupRoster (#68)', () => {
 
     stubCms({
       resourcesByDataset: {
+        // Without a companion file the roster would not be cached, so only the label is missing.
         [CMS_DATASET_IDS.enrollments]: () => {
           metaCalls++;
-          return metaDown
-            ? new Response('meta down', { status: 500 })
-            : new Response(JSON.stringify({ data: [{ name: 'Recovered PPE Q4 2026' }] }), {
-                status: 200,
-              });
+          return ppeReply(metaDown ? '' : 'Recovered PPE Q4 2026');
         },
         [REASSIGNMENTS_ID]: () => {
           metaCalls++;
@@ -1563,10 +1647,7 @@ describe('CmsDataService fetchGroupRoster (#68)', () => {
     let notFoundReassignMeta = 0;
     stubCms({
       resourcesByDataset: {
-        [CMS_DATASET_IDS.enrollments]: () =>
-          new Response(JSON.stringify({ data: [{ name: 'Recovered PPE Q4 2026' }] }), {
-            status: 200,
-          }),
+        [CMS_DATASET_IDS.enrollments]: () => ppeReply('Recovered PPE Q4 2026'),
         [REASSIGNMENTS_ID]: () => {
           notFoundReassignMeta++;
           return new Response(JSON.stringify({ data: [{ name: 'Should Not Fetch' }] }), {
@@ -1584,5 +1665,916 @@ describe('CmsDataService fetchGroupRoster (#68)', () => {
     expect(nfWarm.kind).toBe('not_found');
     expect(nfWarm.cmsReleases).toEqual({ enrollments: 'Recovered PPE Q4 2026' });
     expect(notFoundReassignMeta).toBe(0);
+  });
+});
+
+describe('CmsDataService additional NPIs (#71)', () => {
+  const { enrollments: listedPpe, reassignments: listedReassignment } = ADDITIONAL_NPI_ROWS;
+  const listedRevoked = ADDITIONAL_NPI_ROWS.revocations;
+  const listedData = {
+    [CMS_DATASET_IDS.enrollments]: [...spokanePpe, ...providencePpe, ...listedPpe],
+    [CMS_DATASET_IDS.revocations]: [...revokedSample, ...listedRevoked],
+    [REASSIGNMENTS_ID]: [...arthritisReassignment, ...listedReassignment],
+  };
+  const stubListed = (options: StubCmsOptions = {}) =>
+    stubCms({ ...options, dataByDataset: { ...listedData, ...options.dataByDataset } });
+  const serviceOf = (timeoutMs = 5000) => new CmsDataService(TEST_BASE_URL, timeoutMs);
+  const bad = () => new Response('bad request', { status: 400 });
+
+  /** Each `ENRLMT_ID` read as its dataset and the IDs asked for. */
+  function idReads({ fetchSpy }: ReturnType<typeof stubCms>): [string, string[]][] {
+    return fetchSpy.mock.calls.flatMap(([input]) => {
+      const url = new URL(String(input));
+      if (url.searchParams.get('filter[q][condition][path]') !== 'ENRLMT_ID') return [];
+      const datasetId = url.pathname.split('/').at(-2) as string;
+      return [[datasetId, url.searchParams.getAll('filter[q][condition][value][]')]];
+    });
+  }
+
+  /** Answer an `ENRLMT_ID` read of `datasetId` with `answer`, and everything else as `stub` does. */
+  function onIdRead(stub: ReturnType<typeof stubCms>, datasetId: string, answer: () => Response) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        return url.pathname.includes(datasetId) &&
+          url.searchParams.get('filter[q][condition][path]') === 'ENRLMT_ID'
+          ? answer()
+          : stub.fetchSpy(input, init);
+      }),
+    );
+  }
+
+  /** A response that never comes, failing as `fetch` does once its request is aborted. */
+  const never = (init: RequestInit | undefined) =>
+    new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+    });
+
+  const OAKTREE = {
+    state: 'SC',
+    type: 'PART B SUPPLIER - CLINIC/GROUP PRACTICE',
+    reason: '424.535(A)(3) Felonies',
+    effectiveDate: '2021-12-07',
+    barEndDate: '2031-12-08',
+  };
+  const CLINIC = { type: 'PART B SUPPLIER - CLINIC/GROUP PRACTICE', canBill: true };
+
+  describe('fetchMedicareBatch', () => {
+    it('answers for each NPI alike whichever others are in the batch, in either order', async () => {
+      const stub = stubListed();
+      const service = serviceOf();
+      const expected = {
+        '1154308617': [OAKTREE],
+        '1548247018': [{ ...OAKTREE, listedUnderNpi: '1154308617' }],
+        '1083346050': [],
+      };
+      for (const npis of [
+        ['1154308617'],
+        ['1548247018'],
+        ['1154308617', '1548247018'],
+        ['1548247018', '1154308617'],
+        ['1083346050', '1548247018', '1154308617'],
+      ] as (keyof typeof expected)[][]) {
+        const res = await service.fetchMedicareBatch(npis, createMockContext());
+        for (const npi of npis) {
+          expect(res.byNpi.get(npi)?.revocations).toEqual(expected[npi]);
+          expect(res.byNpi.get(npi)?.enrollments).toEqual([]);
+        }
+        expect(res.additionalNpiGaps).toEqual([]);
+        expect(res.failedDatasets).toEqual([]);
+      }
+      expect(stub.companionCalls).toHaveLength(2);
+      expect(idReads(stub)).toEqual(
+        Array.from({ length: 4 }, () => [CMS_DATASET_IDS.revocations, ['O20031103000265']]),
+      );
+    });
+
+    it('adds enrollments CMS prints under another organization or person after the NPI’s own', async () => {
+      const stub = stubListed();
+      const res = await serviceOf().fetchMedicareBatch(
+        ['1003001066', '1114453883', '1922062512', '1922074434'],
+        createMockContext(),
+      );
+      expect(res.byNpi.get('1003001066')?.enrollments).toEqual([
+        { state: 'GA', ...CLINIC },
+        { state: 'TN', ...CLINIC, listedUnderNpi: '1619983285' },
+      ]);
+      expect(res.byNpi.get('1114453883')?.enrollments).toEqual(
+        ['MN', 'AZ', 'FL'].map((state) => ({ state, ...CLINIC, listedUnderNpi: '1891701637' })),
+      );
+      expect(res.byNpi.get('1922062512')?.enrollments).toEqual([
+        {
+          state: 'LA',
+          type: 'PRACTITIONER - CARDIOVASCULAR DISEASE (CARDIOLOGY)',
+          canBill: true,
+          listedUnderNpi: '1093779522',
+        },
+      ]);
+      // The printed NPI's own answer names no other NPI.
+      expect(res.byNpi.get('1922074434')?.enrollments).toEqual([{ state: 'MN', ...CLINIC }]);
+      expect(stub.dataCalls).toHaveLength(5);
+      // The rows read by ID are not taken for rows of a requested NPI.
+      expect(res.enrollmentNpiById?.has('O20031104000408')).toBe(false);
+    });
+
+    it('reads nothing by enrollment ID when no NPI is in a companion file, cold or warm', async () => {
+      const stub = stubListed();
+      const service = serviceOf();
+      await service.fetchMedicareBatch(['1912261025', '1124482716'], createMockContext());
+      await service.fetchMedicareBatch(['1912261025'], createMockContext());
+      expect(stub.companionCalls).toHaveLength(2);
+      expect(stub.metadataCalls).toHaveLength(4);
+      expect(stub.dataCalls).toHaveLength(8);
+      expect(idReads(stub)).toEqual([]);
+    });
+
+    it('names an enrollment the companion lists and the dataset has no row for', async () => {
+      stubListed();
+      const res = await serviceOf().fetchMedicareBatch(
+        ['1225763881', '1003001066'],
+        createMockContext(),
+      );
+      expect(res.byNpi.get('1225763881')?.enrollments).toEqual([]);
+      expect(res.additionalNpiGaps).toEqual([
+        {
+          dataset: 'enrollments',
+          enrollmentIds: ['O20040720000122'],
+          npi: '1225763881',
+          reason: 'not_in_release',
+        },
+      ]);
+    });
+
+    it('keeps revocations that differ only in listedUnderNpi, and one of two alike', async () => {
+      const row = listedRevoked[0] as Record<string, string>;
+      stubListed({
+        dataByDataset: {
+          [CMS_DATASET_IDS.revocations]: [
+            row,
+            { ...row, NPI: '1548247018', ENRLMT_ID: 'O20990101000001' },
+            { ...row, NPI: '1548247018', ENRLMT_ID: 'O20990101000002' },
+          ],
+        },
+      });
+      const res = await serviceOf().fetchMedicareBatch(['1548247018'], createMockContext());
+      expect(res.byNpi.get('1548247018')?.revocations).toEqual([
+        OAKTREE,
+        { ...OAKTREE, listedUnderNpi: '1154308617' },
+      ]);
+    });
+
+    it('takes an enrollment that prints the NPI once when the companion lists it there too', async () => {
+      const row = listedRevoked[0] as Record<string, string>;
+      stubListed({
+        dataByDataset: { [CMS_DATASET_IDS.revocations]: [{ ...row, NPI: '1548247018' }] },
+      });
+      const res = await serviceOf().fetchMedicareBatch(['1548247018'], createMockContext());
+      expect(res.byNpi.get('1548247018')?.revocations).toEqual([OAKTREE]);
+      expect(res.additionalNpiGaps).toEqual([]);
+    });
+
+    it('keeps every row found by NPI when a companion file is unread, and says which', async () => {
+      const stub = stubListed({ companion: () => new Response('gone', { status: 404 }) });
+      const res = await serviceOf().fetchMedicareBatch(
+        ['1003001066', '1154308617', '1548247018'],
+        createMockContext(),
+      );
+      expect(res.byNpi.get('1003001066')?.enrollments).toEqual([{ state: 'GA', ...CLINIC }]);
+      expect(res.byNpi.get('1154308617')?.revocations).toEqual([OAKTREE]);
+      expect(res.byNpi.get('1548247018')?.revocations).toEqual([]);
+      expect(res.failedDatasets).toEqual([]);
+      expect(res.undatedDatasets).toEqual([]);
+      expect(res.additionalNpiGaps).toEqual([
+        { dataset: 'enrollments', reason: 'companion_unread' },
+        { dataset: 'revocations', reason: 'companion_unread' },
+      ]);
+      expect(idReads(stub)).toEqual([]);
+    });
+
+    it('names what the companion lists when reading it by ID fails, and nothing for other NPIs', async () => {
+      const stub = stubListed();
+      onIdRead(stub, CMS_DATASET_IDS.revocations, bad);
+      const res = await serviceOf().fetchMedicareBatch(
+        ['1154308617', '1548247018'],
+        createMockContext(),
+      );
+      expect(res.byNpi.get('1154308617')?.revocations).toEqual([OAKTREE]);
+      expect(res.byNpi.get('1548247018')?.revocations).toEqual([]);
+      expect(res.failedDatasets).toEqual([]);
+      expect(res.additionalNpiGaps).toEqual([
+        {
+          dataset: 'revocations',
+          enrollmentIds: ['O20031103000265'],
+          npi: '1548247018',
+          reason: 'rows_unread',
+        },
+      ]);
+    });
+
+    it('says nothing about a companion file when its own dataset is unread', async () => {
+      stubListed({
+        companion: () => new Response('gone', { status: 404 }),
+        dataByDataset: { [CMS_DATASET_IDS.revocations]: bad },
+      });
+      const res = await serviceOf().fetchMedicareBatch(['1548247018'], createMockContext());
+      expect(res.failedDatasets).toEqual(['revocations']);
+      expect(res.additionalNpiGaps).toEqual([
+        { dataset: 'enrollments', reason: 'companion_unread' },
+      ]);
+    });
+
+    it('waits one timeout for a stalled companion file and then answers with the rest', async () => {
+      vi.useFakeTimers();
+      stubListed({ companion: never });
+      let settled = false;
+      const pending = serviceOf(5000)
+        .fetchMedicareBatch(['1003001066'], createMockContext(), Date.now() + 52_000)
+        .finally(() => {
+          settled = true;
+        });
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const res = await pending;
+      expect(res.byNpi.get('1003001066')?.enrollments).toEqual([{ state: 'GA', ...CLINIC }]);
+      expect(res.additionalNpiGaps.map((gap) => gap.reason)).toEqual([
+        'companion_unread',
+        'companion_unread',
+      ]);
+    });
+
+    it('asks for nothing by ID once a late companion file has used up the time', async () => {
+      vi.useFakeTimers();
+      const stub = stubListed({
+        companion: () =>
+          new Promise((settle) => {
+            setTimeout(() => settle(new Response(companionCsv('enrollments'))), 2000);
+          }),
+        resourcesByDataset: { [CMS_DATASET_IDS.revocations]: { data: [{ name: 'Revoked' }] } },
+      });
+      const pending = serviceOf(5000).fetchMedicareBatch(
+        ['1003001066'],
+        createMockContext(),
+        Date.now() + 2000,
+      );
+      await vi.advanceTimersByTimeAsync(2000);
+      const res = await pending;
+      expect(res.byNpi.get('1003001066')?.enrollments).toEqual([{ state: 'GA', ...CLINIC }]);
+      expect(res.additionalNpiGaps).toHaveLength(2);
+      expect(idReads(stub)).toEqual([]);
+    });
+
+    it('names what the companion lists when the time runs out on reading it by ID', async () => {
+      vi.useFakeTimers();
+      const stub = stubListed();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: string | URL, init?: RequestInit) =>
+          String(input).includes('ENRLMT_ID') ? never(init) : stub.fetchSpy(input, init),
+        ),
+      );
+      const pending = serviceOf(5000).fetchMedicareBatch(
+        ['1548247018'],
+        createMockContext(),
+        Date.now() + 2000,
+      );
+      await vi.advanceTimersByTimeAsync(2000);
+      const res = await pending;
+      expect(res.byNpi.get('1548247018')?.revocations).toEqual([]);
+      expect(res.additionalNpiGaps).toEqual([
+        expect.objectContaining({ npi: '1548247018', reason: 'rows_unread' }),
+      ]);
+    });
+
+    it('rethrows the caller’s cancellation during the download', async () => {
+      const controller = new AbortController();
+      const reason = new DOMException('Caller cancelled', 'AbortError');
+      let downloading: AbortSignal | null | undefined;
+      stubListed({
+        companion: (init) => {
+          downloading = init?.signal;
+          queueMicrotask(() => controller.abort(reason));
+          return never(init);
+        },
+      });
+      await expect(
+        serviceOf().fetchMedicareBatch(
+          ['1548247018'],
+          createMockContext({ signal: controller.signal }),
+          Date.now() + 52_000,
+        ),
+      ).rejects.toBe(reason);
+      expect(downloading?.aborted).toBe(true);
+    });
+  });
+
+  describe('group affiliations', () => {
+    it('downloads no companion file for groups alone', async () => {
+      const stub = stubCms();
+      await serviceOf().fetchGroupsBatch(['1912261025'], createMockContext());
+      expect(stub.companionCalls).toEqual([]);
+    });
+
+    it('joins groups while a companion file stalls, within a budget that file uses up', async () => {
+      vi.useFakeTimers();
+      const stub = stubCms({ companion: never });
+      const pending = serviceOf(120_000).fetchMedicareAndGroupsBatch(
+        ['1912261025'],
+        ['1912261025'],
+        createMockContext(),
+        Date.now() + 52_000,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(idReads(stub)).toEqual([[CMS_DATASET_IDS.enrollments, ['O20031124000822']]]);
+      await vi.advanceTimersByTimeAsync(52_000);
+      const { groups, medicare } = await pending;
+      expect(groups.ppeJoinFailed).toBe(false);
+      expect(groups.byNpi.get('1912261025')).toEqual([
+        { npi: '1275899072', ...SCRIPPS_AFFILIATION },
+      ]);
+      expect(medicare.failedDatasets).toEqual([]);
+      expect(medicare.additionalNpiGaps).toHaveLength(2);
+    });
+  });
+
+  describe('fetchGroupRoster', () => {
+    const listedClinicians = async (npi: string, stub = stubListed(), service = serviceOf()) => {
+      const res = await service.fetchGroupRoster(npi, createMockContext());
+      if (res.kind !== 'roster') throw new Error(`Expected a roster, got ${res.kind}`);
+      return { res, stub, npis: res.clinicians.map((c) => c.npi) };
+    };
+
+    it('covers an enrollment that prints the NPI and one that lists it', async () => {
+      const { npis, res, stub } = await listedClinicians('1003001066');
+      expect(npis).toEqual(['1003880493', '1063974186', '1700878139', '1932220514']);
+      expect(res.enrollmentCount).toBe(2);
+      expect(res.rawRowCount).toBe(5);
+      expect(res.groupEnrollments).toEqual([
+        {
+          enrollmentId: 'O20040730000639',
+          state: 'TN',
+          revalidationDue: 'TBD',
+          listedUnderNpi: '1619983285',
+        },
+        { enrollmentId: 'O20040819001179', state: 'GA', revalidationDue: '2025-11-30' },
+      ]);
+      expect(res.additionalEnrollments).toEqual([
+        { enrollmentId: 'O20040730000639', listedUnderNpi: '1619983285' },
+      ]);
+      expect(res).not.toHaveProperty('companionUnread');
+      // Roberts reassigns to both enrollments.
+      expect(
+        res.clinicians
+          .find((c) => c.npi === '1700878139')
+          ?.individualEnrollments?.map((e) => e.groupEnrollmentIds),
+      ).toEqual([['O20040730000639'], ['O20040819001179']]);
+
+      expect(idReads(stub)).toEqual([[CMS_DATASET_IDS.enrollments, ['O20040730000639']]]);
+      expect(stub.companionCalls).toEqual(['PPEF_Additional_NPIs_2026.09.29.csv']);
+      expect(stub.metadataCalls).toEqual([CMS_DATASET_IDS.enrollments, REASSIGNMENTS_ID]);
+      // By NPI and by ID from PPE, then the printed and the listed enrollment's rows.
+      expect(stub.dataCalls).toHaveLength(4);
+    });
+
+    it('finds a roster only through the companion file, also when PPE lacks the enrollment', async () => {
+      const { npis, res } = await listedClinicians('1225763881');
+      expect(npis).toEqual(['1922020767', '1750160370', '1447239561']);
+      expect(res.enrollmentCount).toBe(1);
+      expect(res.groupEnrollments).toEqual([
+        { enrollmentId: 'O20040720000122', state: 'DC', revalidationDue: 'TBD' },
+      ]);
+      expect(res.additionalEnrollments).toEqual([{ enrollmentId: 'O20040720000122' }]);
+    });
+
+    it('takes an NPI listed only on an individual enrollment for no organization', async () => {
+      const stub = stubListed();
+      expect(await serviceOf().fetchGroupRoster('1922062512', createMockContext())).toEqual({
+        kind: 'individual_only',
+        additionalOnly: true,
+        cmsReleases: { enrollments: 'Medicare FFS Public Provider Enrollment Q4 2026' },
+      });
+      expect(stub.dataCalls).toEqual([CMS_DATASET_IDS.enrollments]);
+    });
+
+    it('requests nothing by ID and one Reassignment page for an unlisted NPI, and nothing warm', async () => {
+      const service = serviceOf();
+      const { npis, res, stub } = await listedClinicians('1558408104', stubListed(), service);
+      expect(npis).toHaveLength(14);
+      expect(res.additionalEnrollments).toEqual([]);
+      expect(stub.dataCalls).toEqual([CMS_DATASET_IDS.enrollments, REASSIGNMENTS_ID]);
+      expect(idReads(stub)).toEqual([]);
+      const requests = stub.fetchSpy.mock.calls.length;
+      await service.fetchGroupRoster('1558408104', createMockContext());
+      expect(stub.fetchSpy.mock.calls).toHaveLength(requests);
+    });
+
+    it('marks a roster that may lack enrollments and does not cache it', async () => {
+      let gone = true;
+      const stub = stubListed({
+        companion: () =>
+          gone ? new Response('gone', { status: 404 }) : new Response(companionCsv('enrollments')),
+      });
+      const service = serviceOf();
+      const partial = await listedClinicians('1003001066', stub, service);
+      expect(partial.npis).toEqual(['1700878139', '1932220514']);
+      expect(partial.res.companionUnread).toBe(true);
+      expect(partial.res.enrollmentCount).toBe(1);
+      expect(await service.fetchGroupRoster('1225763881', createMockContext())).toEqual({
+        kind: 'not_found',
+        companionUnread: true,
+        cmsReleases: { enrollments: 'Medicare FFS Public Provider Enrollment Q4 2026' },
+      });
+
+      gone = false;
+      expect((await listedClinicians('1003001066', stub, service)).npis).toHaveLength(4);
+      expect((await listedClinicians('1225763881', stub, service)).npis).toHaveLength(3);
+    });
+
+    it('gives the roster without the printed NPIs when they cannot be read, and does not cache it', async () => {
+      const stub = stubListed();
+      const service = serviceOf();
+      onIdRead(stub, CMS_DATASET_IDS.enrollments, bad);
+      const { npis, res } = await listedClinicians('1003001066', stub, service);
+      expect(npis).toHaveLength(4);
+      expect(res.additionalEnrollments).toEqual([{ enrollmentId: 'O20040730000639' }]);
+      expect(res.printedNpisUnread).toBe(true);
+
+      vi.stubGlobal('fetch', stub.fetchSpy);
+      const retried = await listedClinicians('1003001066', stub, service);
+      expect(retried.res.additionalEnrollments).toEqual([
+        { enrollmentId: 'O20040730000639', listedUnderNpi: '1619983285' },
+      ]);
+      expect(retried.res).not.toHaveProperty('printedNpisUnread');
+    });
+
+    it('waits half the budget at most for the printed NPIs', async () => {
+      vi.useFakeTimers();
+      const stub = stubListed();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: string | URL, init?: RequestInit) =>
+          String(input).includes('ENRLMT_ID') ? never(init) : stub.fetchSpy(input, init),
+        ),
+      );
+      const pending = serviceOf(120_000).fetchGroupRoster('1003001066', createMockContext());
+      await vi.advanceTimersByTimeAsync(26_000);
+      expect(await pending).toMatchObject({ enrollmentCount: 2, printedNpisUnread: true });
+    });
+
+    it('throws when reading the clinicians of a listed enrollment fails, and caches nothing', async () => {
+      const stub = stubListed();
+      const service = serviceOf();
+      let failing = true;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL, init?: RequestInit) => {
+          const listed = String(input).includes('O20040730000639');
+          return failing && listed && String(input).includes(REASSIGNMENTS_ID)
+            ? bad()
+            : stub.fetchSpy(input, init);
+        }),
+      );
+      await expect(service.fetchGroupRoster('1003001066', createMockContext())).rejects.toThrow();
+      failing = false;
+      expect((await listedClinicians('1003001066', stub, service)).npis).toHaveLength(4);
+    });
+
+    it('answers for the printed enrollments when a companion file stalls through the budget', async () => {
+      vi.useFakeTimers();
+      const stub = stubListed({ companion: never });
+      let settled = false;
+      const pending = serviceOf(120_000)
+        .fetchGroupRoster('1003001066', createMockContext())
+        .finally(() => {
+          settled = true;
+        });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stub.dataCalls).toEqual([CMS_DATASET_IDS.enrollments, REASSIGNMENTS_ID]);
+      // Half of the 52 s budget, which leaves the other half to read what a late file lists.
+      await vi.advanceTimersByTimeAsync(25_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toMatchObject({ companionUnread: true, enrollmentCount: 1 });
+    });
+
+    it('rethrows one caller’s cancellation during the download and finishes for another', async () => {
+      const gate = Promise.withResolvers<Response>();
+      stubListed({ companion: () => gate.promise });
+      const service = serviceOf();
+      const controller = new AbortController();
+      const reason = new DOMException('Caller cancelled', 'AbortError');
+      const leaving = service.fetchGroupRoster(
+        '1003001066',
+        createMockContext({ signal: controller.signal }),
+      );
+      const staying = service.fetchGroupRoster('1003001066', createMockContext());
+      controller.abort(reason);
+      await expect(leaving).rejects.toBe(reason);
+      gate.resolve(new Response(companionCsv('enrollments')));
+      expect(await staying).toMatchObject({ kind: 'roster', enrollmentCount: 2 });
+    });
+  });
+});
+
+describe('CmsDataService undated datasets (#76)', () => {
+  const missing = () => new Response('missing', { status: 404 });
+  const without = (...keys: CmsDatasetKey[]): StubCmsOptions => ({
+    resourcesByDataset: Object.fromEntries(keys.map((key) => [CMS_DATASET_IDS[key], missing])),
+  });
+  const EVERY = ['enrollments', 'orderRefer', 'optOuts', 'revocations', 'reassignments'] as const;
+  const both = (npi: string) =>
+    new CmsDataService(TEST_BASE_URL, 5000).fetchMedicareAndGroupsBatch(
+      [npi],
+      [npi],
+      createMockContext(),
+    );
+
+  it('names each dataset that was read without a label, zero rows included', async () => {
+    stubCms(without(...EVERY));
+    const res = await both('1497711311');
+    expect(res.medicare.undatedDatasets).toEqual([
+      'enrollments',
+      'orderRefer',
+      'optOuts',
+      'revocations',
+    ]);
+    // No affiliation, so the groups lookup never consulted PPE.
+    expect(res.groups.undatedDatasets).toEqual(['reassignments']);
+    expect(res.medicare.failedDatasets).toEqual([]);
+
+    stubCms();
+    const dated = await both('1912261025');
+    expect(dated.medicare.undatedDatasets).toEqual([]);
+    expect(dated.groups.undatedDatasets).toEqual([]);
+  });
+
+  it('leaves out a dataset whose rows were not read', async () => {
+    const bad = () => new Response('bad', { status: 400 });
+    stubCms({
+      ...without(...EVERY),
+      dataByDataset: { [CMS_DATASET_IDS.optOuts]: bad, [REASSIGNMENTS_ID]: bad },
+    });
+    const res = await both('1912261025');
+    expect(res.medicare.failedDatasets).toEqual(['optOuts']);
+    expect(res.medicare.undatedDatasets).toEqual(['enrollments', 'orderRefer', 'revocations']);
+    expect(res.groups.undatedDatasets).toEqual([]);
+  });
+
+  it('tells an undated PPE join from one that failed or never ran', async () => {
+    const groups = (npi: string) =>
+      new CmsDataService(TEST_BASE_URL, 5000).fetchGroupsBatch([npi], createMockContext());
+    stubCms(without('enrollments', 'reassignments'));
+    expect((await groups('1912261025')).undatedDatasets).toEqual(['reassignments', 'enrollments']);
+    expect((await groups('1497711311')).undatedDatasets).toEqual(['reassignments']);
+
+    stubCms({
+      ...without('enrollments', 'reassignments'),
+      dataByDataset: { [CMS_DATASET_IDS.enrollments]: () => new Response('', { status: 400 }) },
+    });
+    const failed = await groups('1912261025');
+    expect(failed.ppeJoinFailed).toBe(true);
+    expect(failed.undatedDatasets).toEqual(['reassignments']);
+  });
+
+  it('counts a label read that runs out of time as missing', async () => {
+    vi.useFakeTimers();
+    const { fetchSpy } = stubCms();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL, init?: RequestInit) =>
+        String(input).endsWith(`/dataset-resources/${CMS_DATASET_IDS.optOuts}`)
+          ? new Promise<Response>((_, reject) => {
+              init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+                once: true,
+              });
+            })
+          : fetchSpy(input, init),
+      ),
+    );
+    const pending = new CmsDataService(TEST_BASE_URL, 5000).fetchMedicareBatch(
+      ['1912261025'],
+      createMockContext(),
+      Date.now() + 2000,
+    );
+    await vi.advanceTimersByTimeAsync(2000);
+    const res = await pending;
+    expect(res.undatedDatasets).toEqual(['optOuts']);
+    expect(res.byNpi.get('1912261025')?.optOuts).toEqual([]);
+  });
+});
+
+describe('CmsDataService enrollments and revalidation dates (#72, #83)', () => {
+  /** Every reassignment row of organization NPI 1932725215: 26 under each of two enrollments. */
+  const mezaReassignment = loadFixture<Record<string, string>[]>('meza-reassignment.json');
+  const severalReassignment = loadFixture<Record<string, string>[]>(
+    'several-enrollments-reassignment.json',
+  );
+  const severalPpe = loadFixture<Record<string, string>[]>('several-enrollments-ppe.json');
+
+  async function roster(groupNpi: string, rows: Record<string, unknown>[]) {
+    stubCms({
+      dataByDataset: { [CMS_DATASET_IDS.enrollments]: severalPpe, [REASSIGNMENTS_ID]: rows },
+    });
+    const service = new CmsDataService(TEST_BASE_URL, 5000);
+    const res = await service.fetchGroupRoster(groupNpi, createMockContext());
+    if (res.kind !== 'roster') throw new Error(`Expected a roster, got ${res.kind}`);
+    return res;
+  }
+
+  it('characterization: keeps one row per NPI at its first sorted position and drops a row with a blank Individual NPI', async () => {
+    const [kepner] = severalReassignment.filter((r) => r['Individual NPI'] === '1477709996');
+    const row = (npi: string, first: string, last: string, enrollment: string) => ({
+      ...kepner,
+      'Individual NPI': npi,
+      'Individual First Name': first,
+      'Individual Last Name': last,
+      'Individual Enrollment ID': enrollment,
+    });
+    const res = await roster('1003257189', [
+      row('1000000002', 'Bea', 'Moss', 'I20250101000002'),
+      row('1000000001', 'Ann', 'Zed', 'I20250101000003'),
+      row('1000000001', 'Ann', 'Able', 'I20250101000001'),
+      row(' ', 'No', 'Number', 'I20250101000004'),
+    ]);
+    expect(res.clinicians.map((c) => [c.npi, c.name])).toEqual([
+      ['1000000001', 'Ann Able'],
+      ['1000000002', 'Bea Moss'],
+    ]);
+    expect(res.rawRowCount).toBe(3);
+  });
+
+  it('lists both enrollments of the 18 clinicians who reassign to both Meza enrollments', async () => {
+    const res = await roster('1932725215', mezaReassignment);
+
+    expect(res.clinicians).toHaveLength(34);
+    expect(res.rawRowCount).toBe(52);
+    expect(res.groupEnrollments).toEqual([
+      { enrollmentId: 'O20200715002977', state: 'ID', revalidationDue: '2026-07-31' },
+      { enrollmentId: 'O20230324002606', state: 'WA', revalidationDue: 'TBD' },
+    ]);
+
+    const states = res.clinicians.map((c) =>
+      (c.individualEnrollments ?? []).map((e) => e.state ?? c.state).join('+'),
+    );
+    expect(states.filter((s) => s === 'ID+WA')).toHaveLength(18);
+    expect(states.filter((s) => s === 'ID')).toHaveLength(8);
+    expect(states.filter((s) => s === 'WA')).toHaveLength(8);
+
+    const byNpi = new Map(res.clinicians.map((c) => [c.npi, c]));
+    expect(byNpi.get('1083346050')).toEqual({
+      npi: '1083346050',
+      name: 'Austin Brekke',
+      specialty: 'Nurse Practitioner',
+      state: 'ID',
+      individualEnrollments: [
+        {
+          enrollmentId: 'I20250523002229',
+          revalidationDue: 'TBD',
+          state: 'ID',
+          specialty: 'Nurse Practitioner',
+          groupEnrollmentIds: ['O20200715002977'],
+        },
+        {
+          enrollmentId: 'I20220824000157',
+          revalidationDue: 'TBD',
+          state: 'WA',
+          specialty: 'Nurse Practitioner',
+          groupEnrollmentIds: ['O20230324002606'],
+        },
+      ],
+    });
+    expect(byNpi.get('1770370314')?.individualEnrollments).toEqual([
+      {
+        enrollmentId: 'I20250528003552',
+        revalidationDue: 'TBD',
+        state: 'ID',
+        specialty: 'Physician Assistant',
+        groupEnrollmentIds: ['O20200715002977'],
+      },
+      {
+        enrollmentId: 'I20250910004763',
+        revalidationDue: 'TBD',
+        state: 'WA',
+        specialty: 'Physician Assistant',
+        groupEnrollmentIds: ['O20230324002606'],
+      },
+    ]);
+    // Megan Beaudin holds one enrollment, so its state and specialty stay on the row alone.
+    expect(byNpi.get('1992492805')).toEqual({
+      npi: '1992492805',
+      name: 'Megan Beaudin',
+      specialty: 'Nurse Practitioner',
+      state: 'ID',
+      individualEnrollments: [
+        {
+          enrollmentId: 'I20230621002213',
+          revalidationDue: 'TBD',
+          groupEnrollmentIds: ['O20200715002977'],
+        },
+      ],
+    });
+  });
+
+  it('gives state and specialty on every listed enrollment when either differs, and on none when they agree', async () => {
+    // One state, two specialties, under one group enrollment.
+    const kepner = await roster('1003257189', severalReassignment);
+    expect(kepner.groupEnrollments).toEqual([
+      { enrollmentId: 'O20131202001249', state: 'FL', revalidationDue: '2025-06-30' },
+    ]);
+    expect(kepner.clinicians).toEqual([
+      {
+        npi: '1477709996',
+        name: 'Marc Kepner',
+        specialty: 'Psychologist Billing Independently',
+        state: 'FL',
+        individualEnrollments: [
+          {
+            enrollmentId: 'I20131202001362',
+            revalidationDue: 'TBD',
+            state: 'FL',
+            specialty: 'Psychologist Billing Independently',
+          },
+          {
+            enrollmentId: 'I20200625002158',
+            revalidationDue: 'TBD',
+            state: 'FL',
+            specialty: 'Clinical Psychologist',
+          },
+        ],
+      },
+    ]);
+
+    // Two enrollments that agree on both.
+    const salgado = await roster('1295962835', severalReassignment);
+    expect(salgado.clinicians).toEqual([
+      {
+        npi: '1245058239',
+        name: 'Aimee Nikka Salgado',
+        specialty: 'Physical Therapist In Private Practice',
+        state: 'NJ',
+        individualEnrollments: [
+          { enrollmentId: 'I20251017002059', revalidationDue: 'TBD' },
+          { enrollmentId: 'I20251030001578', revalidationDue: 'TBD' },
+        ],
+      },
+    ]);
+
+    // Three enrollments, the last two alike: all three carry both values.
+    const diaz = await roster('1326261249', severalReassignment);
+    expect(diaz.clinicians[0]?.individualEnrollments).toEqual([
+      {
+        enrollmentId: 'I20060428000524',
+        revalidationDue: 'TBD',
+        state: 'TX',
+        specialty: 'Pulmonary Disease',
+        groupEnrollmentIds: ['O20120703000105'],
+      },
+      {
+        enrollmentId: 'I20121109000322',
+        revalidationDue: 'TBD',
+        state: 'NM',
+        specialty: 'Sleep Medicine',
+        groupEnrollmentIds: ['O20190520001832'],
+      },
+      {
+        enrollmentId: 'I20190520001959',
+        revalidationDue: 'TBD',
+        state: 'NM',
+        specialty: 'Sleep Medicine',
+        groupEnrollmentIds: ['O20190520001832'],
+      },
+    ]);
+  });
+
+  it('lists an individual enrollment once with each group enrollment it reassigns to, and only group enrollments that have rows', async () => {
+    const res = await roster('1841693215', severalReassignment);
+    // PPE lists five organization enrollments; O20210630001480 (VA) has no reassignment rows.
+    expect(res.enrollmentCount).toBe(5);
+    expect(res.groupEnrollments).toEqual([
+      { enrollmentId: 'O20150401001576', state: 'TN', revalidationDue: '2025-07-31' },
+      { enrollmentId: 'O20201015002427', state: 'TN', revalidationDue: '2025-11-30' },
+      { enrollmentId: 'O20230605001204', state: 'NM', revalidationDue: 'TBD' },
+      { enrollmentId: 'O20230814003548', state: 'NC', revalidationDue: 'TBD' },
+    ]);
+    expect(res.rawRowCount).toBe(4);
+    expect(res.clinicians).toHaveLength(1);
+    expect(res.clinicians[0]?.individualEnrollments).toEqual([
+      {
+        enrollmentId: 'I20131118000429',
+        revalidationDue: 'TBD',
+        state: 'TN',
+        specialty: 'Psychiatry',
+        groupEnrollmentIds: ['O20150401001576', 'O20201015002427'],
+      },
+      {
+        enrollmentId: 'I20230801003534',
+        revalidationDue: 'TBD',
+        state: 'NM',
+        specialty: 'Psychiatry',
+        groupEnrollmentIds: ['O20230605001204'],
+      },
+      {
+        enrollmentId: 'I20230831001134',
+        revalidationDue: 'TBD',
+        state: 'NC',
+        specialty: 'Psychiatry',
+        groupEnrollmentIds: ['O20230814003548'],
+      },
+    ]);
+  });
+
+  it('caches a roster the size of the largest live one, 21,146 clinicians', async () => {
+    const [kepner] = severalReassignment.filter((r) => r['Individual NPI'] === '1477709996');
+    const { dataCalls } = stubCms({
+      dataByDataset: {
+        [CMS_DATASET_IDS.enrollments]: severalPpe,
+        [REASSIGNMENTS_ID]: Array.from({ length: 21_146 }, (_, i) => ({
+          ...kepner,
+          'Individual NPI': String(1_000_000_000 + i),
+          'Individual Enrollment ID': `I20250101${String(i).padStart(6, '0')}`,
+        })),
+      },
+    });
+    const service = new CmsDataService(TEST_BASE_URL, 5000);
+    const cold = await service.fetchGroupRoster('1003257189', createMockContext());
+    // One PPE page, then 21,146 rows at 5,000 a page.
+    expect(dataCalls).toHaveLength(1 + 5);
+    expect(await service.fetchGroupRoster('1003257189', createMockContext())).toBe(cold);
+    expect(dataCalls).toHaveLength(1 + 5);
+  });
+
+  it('keeps each date with its own enrollment on clinician-to-group affiliations, without another request', async () => {
+    const { dataCalls } = stubCms({
+      dataByDataset: {
+        [CMS_DATASET_IDS.enrollments]: [...severalPpe, ...spokaneGroupsPpe],
+        [REASSIGNMENTS_ID]: severalReassignment,
+      },
+    });
+    const res = await new CmsDataService(TEST_BASE_URL, 5000).fetchGroupsBatch(
+      ['1083346050', '1275769465', '1003027319'],
+      createMockContext(),
+    );
+    expect(dataCalls).toEqual([REASSIGNMENTS_ID, CMS_DATASET_IDS.enrollments]);
+
+    const wa = [{ enrollmentId: 'I20220824000157', revalidationDue: 'TBD' }];
+    const id = [{ enrollmentId: 'I20250523002229', revalidationDue: 'TBD' }];
+    expect(
+      res.byNpi
+        .get('1083346050')
+        ?.map((g) => [g.npi, g.enrollmentId, g.revalidationDue, g.individualEnrollments]),
+    ).toEqual([
+      ['1326005851', 'O20040212000971', '2027-01-31', wa],
+      ['1861867426', 'O20250630001014', 'TBD', id],
+      ['1932725215', 'O20200715002977', '2026-07-31', id],
+      ['1932725215', 'O20230324002606', 'TBD', wa],
+      ['1558408104', 'O20040317000253', 'TBD', wa],
+    ]);
+
+    const carter = [{ enrollmentId: 'I20130924000002', revalidationDue: '2023-09-30' }];
+    expect(
+      res.byNpi
+        .get('1275769465')
+        ?.map((g) => [g.enrollmentId, g.revalidationDue, g.individualEnrollments]),
+    ).toEqual([
+      ['O20040407001159', '2024-08-31', carter],
+      ['O20160802001226', 'TBD', carter],
+      ['O20031215000499', 'TBD', carter],
+    ]);
+
+    // Two individual enrollments under O20031119000948, with different specialties.
+    expect(res.byNpi.get('1003027319')).toEqual([
+      {
+        npi: '1902350846',
+        enrollmentId: 'O20161025002830',
+        name: 'Silversage Physician Services Of Hawaii, Professional Corporation',
+        state: 'HI',
+        reassignments: 11,
+        revalidationDue: '2023-10-31',
+        individualEnrollments: [{ enrollmentId: 'I20070801000544', revalidationDue: 'TBD' }],
+      },
+      {
+        npi: '1063515567',
+        enrollmentId: 'O20031119000948',
+        name: 'Kaiser Foundation Health Plan Inc',
+        state: 'HI',
+        reassignments: 203,
+        revalidationDue: 'TBD',
+        individualEnrollments: [
+          {
+            enrollmentId: 'I20070801000544',
+            revalidationDue: 'TBD',
+            state: 'HI',
+            specialty: 'Nurse Practitioner',
+          },
+          {
+            enrollmentId: 'I20150827002629',
+            revalidationDue: 'TBD',
+            state: 'HI',
+            specialty: 'Certified Clinical Nurse Specialist (Cns)',
+          },
+        ],
+      },
+    ]);
   });
 });

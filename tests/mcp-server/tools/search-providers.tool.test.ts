@@ -19,6 +19,11 @@ import { initCmsDataService } from '@/services/cms/cms-data-service.js';
 import { CMS_DATASET_IDS } from '@/services/cms/types.js';
 import { initNppesService } from '@/services/nppes/nppes-service.js';
 import { getTaxonomyService, initTaxonomyService } from '@/services/taxonomy/taxonomy-service.js';
+import {
+  ADDITIONAL_NPI_ROWS,
+  companionCsv,
+  companionResponse,
+} from '../../helpers/cms-additional-npis.js';
 
 beforeAll(() => {
   initTaxonomyService();
@@ -163,8 +168,8 @@ describe('searchProvidersTool', () => {
     expect(result.structuredContent).not.toHaveProperty('nextPage');
     expect(JSON.stringify(result.content)).toMatch(/201.*200/);
     if (!count) {
-      expect(contractEnrichment(result).notice).toContain('matches end before that offset');
-      expect(JSON.stringify(result.content)).toContain('matches end before that offset');
+      expect(contractEnrichment(result).notice).toContain('No providers at skip 400.');
+      expect(JSON.stringify(result.content)).toContain('No providers at skip 400.');
     }
   });
 
@@ -586,7 +591,7 @@ describe('searchProvidersTool', () => {
 
   it('format: renders an honest empty response and sparse provider row', () => {
     expect(searchProvidersTool.format!({ providers: [] })).toEqual([
-      { type: 'text', text: 'No providers matched.' },
+      { type: 'text', text: 'No providers on this page.' },
     ]);
     const blocks = searchProvidersTool.format!({
       providers: [
@@ -911,7 +916,7 @@ describe('searchProvidersTool location matching across practice locations (#18)'
     const { structured, text } = await run({ city: 'Seattle', postal_code: '98004', limit: 10 });
     expect(structured.providers).toEqual([]);
     expect(structured.notice).toMatch(/none were in the requested location/i);
-    expect(text).toContain('No providers matched.');
+    expect(text).toContain('No providers on this page.');
   });
 
   it('does not filter or add a matchedLocation when no location is requested (characterization)', async () => {
@@ -1135,11 +1140,19 @@ function pageStub(results: unknown[]): ReturnType<typeof vi.fn> {
 
 interface SearchSurface {
   appliedFirstNameAlias?: boolean;
+  appliedTaxonomyDescription?: string;
   cmsReleases?: { enrollments?: string; reassignments?: string };
   continuationPostalCodes?: string[];
+  groupEnrollments?: {
+    enrollmentId: string;
+    listedUnderNpi?: string;
+    revalidationDue?: string;
+    state?: string;
+  }[];
   nextPage?: { skip: number; limit: number };
   notice?: string;
   providers: Record<string, unknown>[];
+  resolvedTaxonomies?: { code: string; description: string }[];
   shown?: number;
   totalCount?: number;
   truncated?: boolean;
@@ -1364,7 +1377,7 @@ describe('search row details (#61)', () => {
       include: ['taxonomies', 'address'],
     });
     expect(structured.providers).toEqual([]);
-    expect(text).toContain('No providers matched.');
+    expect(text).toContain('No providers on this page.');
     expect(text).not.toMatch(/Practice address:|Taxonomies:/);
   });
 });
@@ -1551,6 +1564,1307 @@ describe('effective search filters', () => {
     });
     expect(sentQuery(spy)).toMatchObject({ first_name: 'Joseph', last_name: 'Abate' });
     expect(structured.notice).toBeUndefined();
+  });
+});
+
+// ── #75: wildcard placement and textless values ──────────────────────────────
+// https://github.com/cyanheads/npi-providers-mcp-server/issues/75
+
+describe('searchProvidersTool wildcard placement and textless values (#75)', () => {
+  const MISPLACED =
+    'misplaces "*": it goes only at the end of a value, after at least 2 characters.';
+  const TEXTLESS = 'has no letter or digit for the registry to match.';
+  const RECOVERY =
+    'Read the field error and resend that field: a wildcard is "*" at the end of a value after at least 2 characters, a name or city needs a letter or digit, and state needs a companion filter.';
+
+  /** Expect a local refusal with exactly `message`, on both surfaces, before any request. */
+  async function expectRefused(
+    input: z.input<typeof searchProvidersTool.input>,
+    message: string,
+  ): Promise<void> {
+    const spy = pageStub([ROW]);
+    const { error, text } = await failure(input);
+    expect(spy).not.toHaveBeenCalled();
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('invalid_search_field');
+    expect(error.message).toBe(message);
+    expect(error.data.recovery?.hint).toBe(RECOVERY);
+    expect(text).toContain('a name or city needs a letter or digit');
+    expect(text).toContain(message.slice(message.lastIndexOf('" ') + 2).split('"')[0]);
+  }
+
+  // Seattle rows whose NPIs, names, and taxonomies are live (2026-12-28).
+  const EP_PRIMARY = taxonomyRow(1265627095, [
+    {
+      code: '207RC0001X',
+      desc: 'Internal Medicine, Clinical Cardiac Electrophysiology',
+      primary: true,
+    },
+    { code: '207RC0000X', desc: 'Internal Medicine, Cardiovascular Disease' },
+  ]);
+  const CARDIOLOGY_PRIMARY = taxonomyRow(1245792779, [
+    { code: '207RC0000X', desc: 'Internal Medicine, Cardiovascular Disease' },
+    { code: '208M00000X', desc: 'Hospitalist' },
+    { code: '207RC0000X', desc: 'Internal Medicine, Cardiovascular Disease', primary: true },
+  ]);
+  const PSYCH_PRIMARY = taxonomyRow(1255886677, [
+    { code: '363LF0000X', desc: 'Nurse Practitioner, Family' },
+    { code: '363LP0808X', desc: 'Nurse Practitioner, Psych/Mental Health', primary: true },
+  ]);
+
+  it.each(['Cardio', 'Cardio*', 'Cardio**', 'cardio*'])(
+    'taxonomy_description %j marks the row matched through a secondary taxonomy',
+    async (taxonomy_description) => {
+      const spy = pageStub([EP_PRIMARY, CARDIOLOGY_PRIMARY]);
+      const { structured, text } = await contract({ city: 'Seattle', taxonomy_description });
+      expect(sentQuery(spy).taxonomy_description).toBe(taxonomy_description);
+      expect(structured.appliedTaxonomyDescription).toBe(taxonomy_description);
+      expect(structured.providers.map((row) => row.matchedTaxonomy)).toEqual([
+        { code: '207RC0000X', description: 'Internal Medicine, Cardiovascular Disease' },
+        undefined,
+      ]);
+      expect(structured.notice).toBe(
+        '1 of 2 row(s) matched the specialty filter through a taxonomy other than their primary specialty (see matchedTaxonomy).',
+      );
+      expect(text).toContain(
+        '**Matched specialty:** Internal Medicine, Cardiovascular Disease (207RC0000X)',
+      );
+    },
+  );
+
+  it.each([
+    ['Family*', { code: '363LF0000X', description: 'Nurse Practitioner, Family' }],
+    // The registry matches the space, so a specialization that ends at "Family" doesn't.
+    ['Family *', undefined],
+  ])('compares taxonomy_description %j with any space it holds', async (taxonomy, marked) => {
+    pageStub([PSYCH_PRIMARY]);
+    const { structured } = await contract({ city: 'Seattle', taxonomy_description: taxonomy });
+    expect(structured.providers).toHaveLength(1);
+    expect(structured.providers[0]?.matchedTaxonomy).toEqual(marked);
+  });
+
+  describe.each(['provider', 'authorized_official'] as const)('name_role %s', (name_role) => {
+    it.each(['Sm*ith', '*Smith', '*Smith*', 'O*', '*', '**', 'Smi*th*', 'O\u0301*'])(
+      'refuses the wildcard %j in each name before a request',
+      async (value) => {
+        for (const field of ['first_name', 'last_name'] as const) {
+          await expectRefused({ name_role, [field]: value }, `${field} "${value}" ${MISPLACED}`);
+        }
+        await expectRefused(
+          name_role === 'provider'
+            ? { organization_name: value }
+            : { name_role, organization_name: value, last_name: 'Smith' },
+          `organization_name "${value}" ${MISPLACED}`,
+        );
+        await expectRefused(
+          { name_role, name_search: `${value} Smith` },
+          `first_name "${value}" (from name_search) ${MISPLACED}`,
+        );
+        await expectRefused(
+          { name_role, name_search: `Ann ${value}` },
+          `last_name "${value}" (from name_search) ${MISPLACED}`,
+        );
+      },
+    );
+
+    it.each(['--', '---', '\u2013\u2013'])('refuses %j in every name', async (value) => {
+      await expectRefused({ name_role, first_name: value }, `first_name "${value}" ${TEXTLESS}`);
+      await expectRefused({ name_role, last_name: value }, `last_name "${value}" ${TEXTLESS}`);
+      await expectRefused(
+        name_role === 'provider'
+          ? { organization_name: value }
+          : { name_role, organization_name: value, last_name: 'Smith' },
+        `organization_name "${value}" ${TEXTLESS}`,
+      );
+    });
+
+    it('refuses a textless name_search token unless an explicit field overrides it', async () => {
+      await expectRefused(
+        { name_role, name_search: 'John -' },
+        `last_name "-" (from name_search) ${TEXTLESS}`,
+      );
+      const spy = pageStub([]);
+      await contract({ name_role, name_search: 'John -', last_name: 'Smith' });
+      expect(sentQuery(spy)).toMatchObject({ first_name: 'John', last_name: 'Smith' });
+    });
+
+    it.each([
+      'Smith**',
+      "O'*",
+      'D *',
+      'A &*',
+      '#1*',
+      '24*',
+      '--*',
+      'Smith-J*',
+      'N/A*',
+      'Toronto, O*',
+      'O',
+      'X',
+      '3M',
+      '24',
+      '7',
+      'Jr.',
+      'J.R.',
+      'Smith Jr.',
+      'Smith, MD',
+      'A & A',
+      '20/20',
+      "O'Brien-Smith",
+    ])('sends %j as written in each name', async (value) => {
+      for (const field of ['first_name', 'last_name', 'organization_name'] as const) {
+        const spy = pageStub([ROW]);
+        await contract(
+          name_role === 'authorized_official'
+            ? { name_role, last_name: 'Smith', [field]: value }
+            : { [field]: value },
+        );
+        expect(sentQuery(spy)[field]).toBe(value);
+      }
+    });
+
+    // The registry prefix-matches a first name it knows no variants of: "." finds .WILLIAM,
+    // ".." finds ..IRENE, "//" finds //BRENDA (2026-12-28).
+    it.each(['.', '-', "'", '..', '//'])(
+      'sends the punctuation first_name %j, which the registry matches as a prefix',
+      async (first_name) => {
+        const spy = pageStub([ROW]);
+        await contract({ name_role, first_name });
+        expect(sentQuery(spy).first_name).toBe(first_name);
+      },
+    );
+  });
+
+  it.each(['-', '.', "'", '&', '--', '...', '- -', '/', '\u2013', '\u2019'])(
+    'refuses %j in last_name, organization_name and city',
+    async (value) => {
+      await expectRefused({ last_name: value }, `last_name "${value}" ${TEXTLESS}`);
+      await expectRefused({ organization_name: value }, `organization_name "${value}" ${TEXTLESS}`);
+      await expectRefused({ city: value }, `city "${value}" ${TEXTLESS}`);
+    },
+  );
+
+  it.each(['Fa*mily', '*Family', 'F*', '*'])(
+    'refuses taxonomy_description %j before a request',
+    async (taxonomy_description) => {
+      await expectRefused(
+        { city: 'Seattle', taxonomy_description },
+        `taxonomy_description "${taxonomy_description}" ${MISPLACED}`,
+      );
+    },
+  );
+
+  it.each(['Family**', 'Psych/*', 'F', 'Family *', 'Psych/Mental Health', '--'])(
+    'sends taxonomy_description %j as written',
+    async (taxonomy_description) => {
+      const spy = pageStub([]);
+      const { structured } = await contract({ city: 'Seattle', taxonomy_description });
+      expect(sentQuery(spy).taxonomy_description).toBe(taxonomy_description);
+      expect(structured.appliedTaxonomyDescription).toBe(taxonomy_description);
+    },
+  );
+
+  it('names every refused field in one error', async () => {
+    await expectRefused(
+      { first_name: 'J*', last_name: '--', city: '.', taxonomy_description: 'Fa*mily' },
+      `first_name "J*" ${MISPLACED} last_name "--" ${TEXTLESS} city "." ${TEXTLESS} taxonomy_description "Fa*mily" ${MISPLACED}`,
+    );
+  });
+
+  it.each(['', '   ', '\u00a0'])('treats a blank value %j as omitted', async (blank) => {
+    const spy = pageStub([]);
+    await contract({
+      name_search: blank,
+      first_name: blank,
+      last_name: 'Smith',
+      organization_name: blank,
+      city: blank,
+      taxonomy_description: blank,
+    });
+    expect(sentQuery(spy)).toEqual({ version: '2.1', limit: '10', skip: '0', last_name: 'Smith' });
+  });
+});
+
+// ── #77: pasted apostrophes, dashes, and spaces ──────────────────────────────
+// https://github.com/cyanheads/npi-providers-mcp-server/issues/77
+
+describe('searchProvidersTool pasted apostrophes, dashes and spaces (#77)', () => {
+  const APOSTROPHES = [
+    '\u0060',
+    '\u00b4',
+    '\u02bc',
+    '\u2018',
+    '\u2019',
+    '\u201b',
+    '\u2032',
+    '\uff07',
+  ];
+  const DASHES = [
+    '\u2010',
+    '\u2011',
+    '\u2012',
+    '\u2013',
+    '\u2014',
+    '\u2015',
+    '\u2212',
+    '\ufe63',
+    '\uff0d',
+  ];
+  const SPACES = ['\u00a0', '\u2007', '\u2009', '\u202f', '\u3000'];
+  const codePoint = (character: string) =>
+    `U+${character.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
+
+  it.each([
+    ...APOSTROPHES.map((character) => [codePoint(character), character, "'"]),
+    ...DASHES.map((character) => [codePoint(character), character, '-']),
+    ...SPACES.map((character) => [codePoint(character), character, ' ']),
+  ] as [string, string, string][])(
+    'sends %s in its ASCII form in each text field, with one notice sentence per field',
+    async (_label, pasted, ascii) => {
+      const sent = `Ab${pasted}Cd`;
+      const searched = `Ab${ascii}Cd`;
+      const people = { first_name: sent, last_name: sent };
+      const place = { city: sent, taxonomy_description: sent };
+      for (const input of [
+        { ...people, ...place },
+        { organization_name: sent, ...place },
+        {
+          name_role: 'authorized_official' as const,
+          ...people,
+          organization_name: sent,
+          ...place,
+        },
+      ]) {
+        const spy = pageStub([]);
+        const { structured, text } = await contract(input);
+        const query = sentQuery(spy);
+        const fields = Object.keys(input).filter((key) => key !== 'name_role');
+        for (const field of fields) {
+          expect(query[field]).toBe(searched);
+          expect(
+            structured.notice?.split(`${field} "${sent}" was searched as "${searched}".`),
+          ).toHaveLength(2);
+          expect(text).toContain(`${field} "Ab`);
+        }
+        expect(text.split(`was searched as "${searched}".`)).toHaveLength(fields.length + 1);
+        expect(structured.appliedTaxonomyDescription).toBe(searched);
+      }
+    },
+  );
+
+  it('maps, unaccents and keeps the wildcard of one name_search, one sentence per field', async () => {
+    const spy = pageStub([]);
+    const { structured, text } = await contract({ name_search: 'José D’Ángelo*' });
+    expect(sentQuery(spy)).toMatchObject({ first_name: 'Jose', last_name: "D'Angelo*" });
+    const spellings =
+      'first_name "José" was searched as "Jose". last_name "D’Ángelo*" was searched as "D\'Angelo*".';
+    expect(structured.notice?.startsWith(`${spellings} No providers matched.`)).toBe(true);
+    expect(text).toContain('was searched as "D\'Angelo\\*".');
+  });
+
+  it.each([
+    // A non-breaking space is the only separator: it splits the name and is in neither token.
+    [{ name_search: 'John\u00a0Smith' }, { first_name: 'John', last_name: 'Smith' }, undefined],
+    // Only the token an explicit field leaves in effect is searched or reported.
+    [
+      { name_search: 'Ann O’Brien', last_name: 'Smith–Jones' },
+      { first_name: 'Ann', last_name: 'Smith-Jones' },
+      'last_name "Smith–Jones" was searched as "Smith-Jones".',
+    ],
+    [
+      { name_search: 'D’Arcy O’Brien', last_name: 'Smith' },
+      { first_name: "D'Arcy", last_name: 'Smith' },
+      'first_name "D’Arcy" was searched as "D\'Arcy".',
+    ],
+    // A full-width form beside an ASCII one.
+    [
+      { last_name: "O\uff07Brien-O'Neil" },
+      { last_name: "O'Brien-O'Neil" },
+      'last_name "O\uff07Brien-O\'Neil" was searched as "O\'Brien-O\'Neil".',
+    ],
+    [{ last_name: 'O’*' }, { last_name: "O'*" }, 'last_name "O’*" was searched as "O\'*".'],
+    [{ first_name: '–' }, { first_name: '-' }, 'first_name "–" was searched as "-".'],
+  ])('reads %j together with the forms already accepted', async (input, query, notice) => {
+    const spy = pageStub([ROW]);
+    const { structured } = await contract(input);
+    expect(sentQuery(spy)).toMatchObject(query);
+    expect(structured.notice).toBe(notice);
+  });
+
+  it('keeps rows recorded with the ASCII form, and marks a former name', async () => {
+    pageStub([
+      {
+        ...ROW,
+        other_names: [{ type: 'Former Name', first_name: 'JOSEPH', last_name: "O'BRIEN" }],
+        addresses: [{ address_purpose: 'LOCATION', city: "COEUR D'ALENE", state: 'ID' }],
+      },
+      { ...ROW, number: 1245792779, addresses: OUT_OF_LOCATION_ROW.addresses },
+    ]);
+    const { structured, text } = await contract({ last_name: 'O’Brien', city: 'Coeur d’Alene' });
+    expect(structured.providers).toMatchObject([
+      { npi: '1720034424', matchedOtherName: { name: "JOSEPH O'BRIEN", type: 'Former Name' } },
+    ]);
+    expect(structured.notice).toContain('1 out-of-location row(s)');
+    expect(text).toContain("**Matched other name:** JOSEPH O'BRIEN (Former Name)");
+  });
+
+  it.each(['Women’s Health Nurse Practitioner', 'Women’s\u00a0Health Nurse Practitioner'])(
+    'decodes the display name %j and reports the text it was searched as',
+    async (taxonomy_description) => {
+      const spy = pageStub([]);
+      const { structured } = await contract({ city: 'Seattle', taxonomy_description });
+      expect(sentQuery(spy).taxonomy_description).toBe("Women's Health");
+      expect(structured.resolvedTaxonomies).toEqual([
+        { code: '363LW0102X', description: "Women's Health" },
+      ]);
+      expect(structured.notice).toContain(
+        `taxonomy_description "${taxonomy_description}" was searched as "Women's Health".`,
+      );
+    },
+  );
+
+  it('adds no notice for an ASCII display name or code', async () => {
+    for (const taxonomy_description of ["Women's Health Nurse Practitioner", '363LW0102X']) {
+      pageStub([]);
+      const { structured } = await contract({ city: 'Seattle', taxonomy_description });
+      expect(structured.resolvedTaxonomies?.[0]?.code).toBe('363LW0102X');
+      expect(structured.notice).not.toContain('was searched as');
+    }
+  });
+
+  it.each(DASHES)('reads a ZIP+4 written with %j as its 9 digits, with no notice', async (dash) => {
+    const spy = pageStub([
+      practiceRow(1000000001, { city: 'SEATTLE', state: 'WA', postal_code: '981053901' }),
+    ]);
+    const { structured } = await contract({
+      last_name: 'Smith',
+      postal_code: ` 98105${dash}3901 `,
+    });
+    expect(sentQuery(spy).postal_code).toBe('981053901');
+    expect(structured.providers).toHaveLength(1);
+    expect(structured.notice).toBeUndefined();
+  });
+
+  it.each(['98105\u2019-3901', '98105\u2013390', '98\u2013105'])(
+    'leaves postal_code %j to registry validation, as written',
+    async (postal_code) => {
+      const spy = fieldErrorStub('postal_code', '05', 'Field contains special character(s)');
+      const { error } = await failure({ last_name: 'Smith', postal_code });
+      expect(sentQuery(spy).postal_code).toBe(postal_code);
+      expect(error.data.recovery?.hint).toContain('ddddd-dddd');
+    },
+  );
+
+  // Hawaiian ʻokina, the soft-sign mark, and the soft hyphen have no one ASCII reading.
+  it.each(['\u02bb', '\u02b9', '\u00ad'])(
+    'leaves %j to registry validation in each text field',
+    async (character) => {
+      for (const field of ['last_name', 'organization_name', 'city'] as const) {
+        for (const value of [`Ka${character}ae`, character]) {
+          const spy = fieldErrorStub(field, '05', 'Field contains special character(s)');
+          const { error } = await failure({ [field]: value });
+          expect(sentQuery(spy)[field]).toBe(value);
+          expect(error.data.reason).toBe('invalid_search_field');
+        }
+      }
+    },
+  );
+
+  it.each(['Smith Jones', 'Smith-Jones', 'OBrien', "O'Brien", "SAN F'x*", 'Smith  Jones'])(
+    'sends the ASCII spelling %j unchanged, with no notice',
+    async (value) => {
+      const spy = pageStub([ROW]);
+      const { structured } = await contract({ first_name: value, last_name: value });
+      expect(sentQuery(spy)).toMatchObject({ first_name: value, last_name: value });
+      expect(structured.notice).toBeUndefined();
+    },
+  );
+});
+
+// ── Wildcards the registry never matches ─────────────────────────────────────
+
+describe('searchProvidersTool wildcard after a period or parenthesis', () => {
+  const RULE =
+    'can\'t match: the registry finds nothing for "*" after text that contains a period or "(".';
+  const WITHOUT = 'Leaving that character out finds only names recorded without it.';
+
+  // Live 2026-12-28: each finds nothing, while the complete name and the shorter prefix do.
+  it.each([
+    [{ last_name: 'St. C*' }, 'last_name "St. C*"', 'St*'],
+    [{ last_name: 'St.*' }, 'last_name "St.*"', 'St*'],
+    [{ city: 'Mt. P*', state: 'UT' }, 'city "Mt. P*"', 'Mt*'],
+    [{ organization_name: 'St. Luke*' }, 'organization_name "St. Luke*"', 'St*'],
+    [
+      { organization_name: 'Quotient Sciences (A*' },
+      'organization_name "Quotient Sciences (A*"',
+      'Quotient Sciences*',
+    ],
+    [
+      { name_role: 'authorized_official' as const, last_name: 'St. C*' },
+      'last_name "St. C*"',
+      'St*',
+    ],
+    [{ last_name: 'Smith', first_name: 'Wm.*' }, 'first_name "Wm.*"', 'Wm*'],
+  ])('says %j finds nothing and what to send instead', async (input, label, prefix) => {
+    pageStub([]);
+    const { structured, text } = await contract(input);
+    expect(structured.notice).toBe(
+      `No providers matched. ${label} ${RULE} Send the complete name without "*", or end it before that character ("${prefix}"). ${WITHOUT}`,
+    );
+    expect(text).toContain('Send the complete name without "\\*"');
+    expect(text).toContain('finds only names recorded without it.');
+  });
+
+  it.each(['J.R*', '.W*', '(B*', 'J .*'])(
+    'names no shorter prefix for %j, which leaves under 2 characters',
+    async (first_name) => {
+      pageStub([]);
+      const { structured } = await contract({ first_name });
+      expect(structured.notice).toBe(
+        `No providers matched. first_name "${first_name}" ${RULE} Send the complete name without "*". ${WITHOUT}`,
+      );
+    },
+  );
+
+  it('explains it past skip 0 too, in place of advice to page back', async () => {
+    pageStub([]);
+    const { structured } = await contract({ last_name: 'St. C*', skip: 200 });
+    expect(structured.notice).toContain('last_name "St. C*" can\'t match');
+    expect(structured.notice).not.toContain('page back');
+  });
+
+  it('joins a spelling sentence and one sentence per wildcard, quoting each value as sent', async () => {
+    pageStub([]);
+    const { structured, text } = await contract({ name_search: 'Wm.* St.–<b>*' });
+    expect(structured.notice).toBe(
+      `last_name "St.–<b>*" was searched as "St.-<b>*". No providers matched. first_name "Wm.*" ${RULE} Send the complete name without "*", or end it before that character ("Wm*"). ${WITHOUT} last_name "St.–<b>*" ${RULE} Send the complete name without "*", or end it before that character ("St*"). ${WITHOUT}`,
+    );
+    expect(text).not.toContain('<b>*');
+  });
+
+  it('escapes the quoted value when no spelling changed', async () => {
+    pageStub([]);
+    const { structured, text } = await contract({ last_name: 'St.<b>*' });
+    expect(structured.notice).toContain('"St.<b>*"');
+    expect(text).toContain('St.\\<b>\\*');
+  });
+
+  it.each([
+    [{ last_name: 'St. Clair' }, []],
+    [{ last_name: 'St*' }, []],
+    [{ last_name: 'St. C*' }, [ROW]],
+  ])('says nothing of it for %j with rows %j', async (input, rows) => {
+    pageStub(rows);
+    const { structured } = await contract(input);
+    expect(structured.notice ?? '').not.toContain("can't match");
+  });
+
+  it.each(['Thoracic Surgery (C*', 'MilitaryU.S. Coast Guard Pharmacy*'])(
+    'an unmatched taxonomy_description %j is told to drop the wildcard',
+    async (taxonomy_description) => {
+      const spy = fieldErrorStub(
+        'taxonomy_description',
+        '14',
+        'No taxonomy codes found with entered description',
+      );
+      const { error, text } = await failure({ taxonomy_description, city: 'Seattle' });
+      expect(sentQuery(spy).taxonomy_description).toBe(taxonomy_description);
+      expect(error.data.reason).toBe('unmatched_taxonomy_description');
+      expect(error.data.recovery?.hint).toBe(
+        'The registry finds no taxonomy for "*" after text that contains a period or "(". Send taxonomy_description without "*", which matches the same taxonomies as a prefix.',
+      );
+      expect(text).toContain('matches the same taxonomies as a prefix');
+    },
+  );
+
+  it('an unmatched wildcard over a text bundled codes send names the same way past it', async () => {
+    fieldErrorStub(
+      'taxonomy_description',
+      '14',
+      'No taxonomy codes found with entered description',
+    );
+    const { error } = await failure({ taxonomy_description: 'Diabetology*', city: 'Seattle' });
+    expect(error.data.recovery?.hint).toBe(
+      'The registry has no taxonomy named "Diabetology" (NUCC 207QB0505X, 207QD0401X), so resolving the specialty or passing the code again sends the same text. Search the code\'s classification instead, which also matches its other specializations: taxonomy_description "Internal Medicine" for 207QB0505X or "Family Medicine" for 207QD0401X.',
+    );
+  });
+});
+
+// ── #80: practice country ────────────────────────────────────────────────────
+// https://github.com/cyanheads/npi-providers-mcp-server/issues/80
+
+/** One address row as the registry records it. */
+interface RecordedPlace {
+  address_1?: string;
+  address_purpose?: string;
+  city?: string;
+  country_code?: string;
+  postal_code?: string;
+  state?: string;
+}
+
+/** A registry row at `primary`, with secondary practices and an optional mailing address. */
+function placedRow(
+  npi: number,
+  primary: RecordedPlace,
+  practiceLocations: RecordedPlace[] = [],
+  mailing?: RecordedPlace,
+) {
+  return {
+    number: npi,
+    enumeration_type: 'NPI-1',
+    basic: { first_name: 'PAT', last_name: 'SMITH', status: 'A' },
+    addresses: [
+      ...(mailing ? [{ ...mailing, address_purpose: 'MAILING' }] : []),
+      { address_purpose: 'LOCATION', ...primary },
+    ],
+    practiceLocations,
+  };
+}
+
+describe('searchProvidersTool country_code (#80)', () => {
+  const VANCOUVER = {
+    city: 'VANCOUVER',
+    state: 'BRITISH COLUMBIA',
+    postal_code: 'V6E 4V2',
+    country_code: 'CA',
+  };
+  // Live rows of Vancouver + CA (2026-12-28): one matched on its primary practice, one on a
+  // secondary practice, and one that practices in Palo Alto, US and Toronto, CA.
+  const PRIMARY_CA = placedRow(1225267800, VANCOUVER, [], VANCOUVER);
+  const SECONDARY_CA = placedRow(
+    1841764016,
+    { city: 'SAN FRANCISCO', state: 'CA', postal_code: '941044602', country_code: 'US' },
+    [
+      {
+        address_purpose: 'LOCATION',
+        city: 'NEW YORK',
+        state: 'NY',
+        postal_code: '100366413',
+        country_code: 'US',
+      },
+      { address_purpose: 'LOCATION', ...VANCOUVER, postal_code: 'V5Y 1N3' },
+    ],
+  );
+  const TWO_COUNTRIES = placedRow(
+    1073201521,
+    { city: 'PALO ALTO', state: 'CA', postal_code: '943052200', country_code: 'US' },
+    [
+      {
+        address_purpose: 'LOCATION',
+        city: 'TORONTO',
+        state: 'ON',
+        postal_code: 'M5G 1X8',
+        country_code: 'CA',
+      },
+    ],
+  );
+  const npis = (structured: SearchSurface) => structured.providers.map((row) => row.npi);
+
+  it('shows no country without country_code, whatever the registry records (characterization)', async () => {
+    const spy = pageStub([PRIMARY_CA, SECONDARY_CA]);
+    const { structured, text } = await contract({ city: 'Vancouver', include: ['address'] });
+    expect(sentQuery(spy)).toEqual({
+      version: '2.1',
+      limit: '10',
+      skip: '0',
+      city: 'Vancouver',
+      address_purpose: 'LOCATION',
+    });
+    expect(structured.providers.map((row) => [row.npi, row.matchedLocation])).toEqual([
+      ['1225267800', undefined],
+      ['1841764016', { city: 'VANCOUVER', state: 'BRITISH COLUMBIA', postalCode: 'V5Y 1N3' }],
+    ]);
+    expect(structured.notice).toBeUndefined();
+    expect(JSON.stringify(structured)).not.toContain('countryCode');
+    expect(text).toContain('**Location:** VANCOUVER, BRITISH COLUMBIA V6E 4V2\n');
+    expect(text).not.toContain('country');
+  });
+
+  it.each(['ca', 'CA', ' Ca '])(
+    'sends %j as CA and keeps primary and secondary matches, naming each country',
+    async (country_code) => {
+      const spy = pageStub([PRIMARY_CA, SECONDARY_CA]);
+      const { structured, text } = await contract({ city: 'Vancouver', country_code });
+      expect(sentQuery(spy)).toEqual({
+        version: '2.1',
+        limit: '10',
+        skip: '0',
+        city: 'Vancouver',
+        country_code: 'CA',
+        address_purpose: 'LOCATION',
+      });
+      expect(structured.providers).toEqual([
+        {
+          npi: '1225267800',
+          type: 'individual',
+          name: 'PAT SMITH',
+          city: 'VANCOUVER',
+          state: 'BRITISH COLUMBIA',
+          postalCode: 'V6E 4V2',
+          countryCode: 'CA',
+          status: 'active',
+        },
+        {
+          npi: '1841764016',
+          type: 'individual',
+          name: 'PAT SMITH',
+          city: 'SAN FRANCISCO',
+          state: 'CA',
+          postalCode: '941044602',
+          countryCode: 'US',
+          matchedLocation: {
+            city: 'VANCOUVER',
+            state: 'BRITISH COLUMBIA',
+            postalCode: 'V5Y 1N3',
+            countryCode: 'CA',
+          },
+          status: 'active',
+        },
+      ]);
+      expect(structured.notice).toBeUndefined();
+      expect(text).toContain('**Location:** VANCOUVER, BRITISH COLUMBIA V6E 4V2 (country CA)');
+      expect(text).toContain('**Location:** SAN FRANCISCO, CA 941044602 (country US)');
+      expect(text).toContain(
+        '**Matched practice location:** VANCOUVER, BRITISH COLUMBIA V5Y 1N3 (country CA)',
+      );
+    },
+  );
+
+  it('names the country of the practice address it adds, and only its locality for an unlabeled practice', async () => {
+    pageStub([
+      placedRow(1000000001, { ...VANCOUVER, address_1: '1 GRANVILLE ST' }),
+      placedRow(1000000002, { city: 'SEATTLE', state: 'WA', country_code: 'US' }, [
+        { ...VANCOUVER, address_purpose: 'LOCATION', address_1: '2 GRANVILLE ST' },
+      ]),
+      placedRow(1000000003, { city: 'SEATTLE', state: 'WA', country_code: 'US' }, [
+        { ...VANCOUVER, address_1: 'UNLABELED' },
+      ]),
+    ]);
+    const { structured, text } = await contract({
+      city: 'Vancouver',
+      country_code: 'CA',
+      include: ['address'],
+    });
+    const place = {
+      city: 'VANCOUVER',
+      state: 'BRITISH COLUMBIA',
+      postalCode: 'V6E 4V2',
+      countryCode: 'CA',
+    };
+    expect(structured.providers.map((row) => [row.practiceAddress, row.matchedLocation])).toEqual([
+      [{ line1: '1 GRANVILLE ST', ...place }, undefined],
+      [{ line1: '2 GRANVILLE ST', ...place }, place],
+      [undefined, place],
+    ]);
+    expect(text).toContain(
+      '**Practice address:** 2 GRANVILLE ST, VANCOUVER, BRITISH COLUMBIA V6E 4V2 (country CA)',
+    );
+    expect(text).not.toContain('UNLABELED');
+  });
+
+  it('names a country recorded with no city, state, or postal code', async () => {
+    pageStub([placedRow(1000000001, { country_code: 'NG' })]);
+    const { structured, text } = await contract({ country_code: 'NG' });
+    expect(structured.providers[0]).toMatchObject({ countryCode: 'NG' });
+    expect(text).toMatch(/^\*\*Location:\*\* \(country NG\)$/m);
+  });
+
+  it('drops a row whose city and country are on two practices', async () => {
+    pageStub([TWO_COUNTRIES]);
+    const split = await contract({ city: 'Palo Alto', country_code: 'CA' });
+    expect(split.structured.providers).toEqual([]);
+    expect(split.structured.notice).toContain('none were in the requested location');
+    const toronto = await contract({ city: 'Toronto', country_code: 'CA' });
+    expect(toronto.structured.providers).toMatchObject([
+      { countryCode: 'US', matchedLocation: { city: 'TORONTO', countryCode: 'CA' } },
+    ]);
+  });
+
+  it('matches country, city, state and postal code on one practice', async () => {
+    const TIJUANA = { city: 'TIJUANA', state: 'BC', postal_code: '22000', country_code: 'MX' };
+    pageStub([
+      placedRow(1000000001, TIJUANA),
+      placedRow(1000000002, { ...TIJUANA, country_code: 'US' }),
+      placedRow(1000000003, { ...TIJUANA, state: 'BAJA CALIFORNIA' }),
+      placedRow(1000000004, { ...TIJUANA, postal_code: '32000' }),
+      placedRow(1000000005, { ...TIJUANA, city: 'TECATE' }),
+      placedRow(1000000006, { ...TIJUANA, country_code: 'US' }, [
+        { ...TIJUANA, city: 'TECATE' },
+        TIJUANA,
+      ]),
+    ]);
+    const { structured } = await contract({
+      city: 'tij*',
+      state: 'bc',
+      postal_code: '22*',
+      country_code: 'mx',
+    });
+    expect(npis(structured)).toEqual(['1000000001', '1000000006']);
+    expect(structured.notice).toContain('4 out-of-location row(s)');
+  });
+
+  it('never matches a mailing address, or a practice with no country code', async () => {
+    const { country_code: _, ...unnamed } = VANCOUVER;
+    const SEATTLE = { city: 'SEATTLE', state: 'WA', country_code: 'US' };
+    pageStub([
+      placedRow(1000000001, SEATTLE, [], VANCOUVER),
+      placedRow(1000000002, SEATTLE, [{ ...VANCOUVER, address_purpose: 'MAILING' }]),
+      placedRow(1000000003, unnamed),
+      placedRow(1000000004, SEATTLE, [unnamed]),
+      placedRow(1000000005, VANCOUVER),
+    ]);
+    const { structured } = await contract({ country_code: 'CA' });
+    expect(npis(structured)).toEqual(['1000000005']);
+  });
+
+  it.each(['UK', 'uk'])('searches %s as GB and says so', async (country_code) => {
+    const spy = pageStub([
+      placedRow(1000000001, { city: 'LONDON', state: 'ENGLAND', country_code: 'GB' }),
+    ]);
+    const { structured, text } = await contract({ city: 'London', country_code });
+    expect(sentQuery(spy).country_code).toBe('GB');
+    expect(npis(structured)).toEqual(['1000000001']);
+    expect(structured.notice).toBe(`country_code "${country_code}" was searched as "GB".`);
+    expect(text).toContain(`country_code "${country_code}" was searched as "GB".`);
+  });
+
+  it.each([
+    ['PR', 'send state "PR"'],
+    ['RS', 'send "CS" (Serbia and Montenegro)'],
+    ['CAN', 'takes a two-letter code'],
+    ['C1', 'takes a two-letter code'],
+    ['XX', 'takes a two-letter code'],
+    ['Canada', 'Send the two-letter code "CA" (Canada).'],
+  ])('refuses %s before a request, saying what to send', async (country_code, hint) => {
+    const spy = pageStub([PRIMARY_CA]);
+    const { error, text } = await failure({ city: 'Vancouver', country_code });
+    expect(spy).not.toHaveBeenCalled();
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('invalid_search_field');
+    expect(error.message).toBe(
+      `country_code "${country_code}" is not a code on the registry's country list.`,
+    );
+    expect(error.data.recovery?.hint).toContain(hint);
+    expect(text).toContain(hint);
+  });
+
+  it.each(['', '   ', '\t'])('treats a blank country_code %j as omitted', async (country_code) => {
+    const spy = pageStub([ROW]);
+    const { structured } = await contract({ last_name: 'Abate', country_code });
+    expect(sentQuery(spy)).toEqual({ version: '2.1', limit: '10', skip: '0', last_name: 'Abate' });
+    expect(structured.providers[0]).not.toHaveProperty('countryCode');
+    expect((await failure({ country_code })).error.data.reason).toBe('no_search_criteria');
+  });
+
+  it.each<z.input<typeof searchProvidersTool.input>>([
+    { country_code: 'CA' },
+    { country_code: 'CA', state: 'BC' },
+    { country_code: 'CA', provider_type: 'organization' },
+    { country_code: 'UM' },
+    { country_code: 'US', city: 'Vancouver' },
+    { country_code: 'US', last_name: 'Smith' },
+    { country_code: 'US', first_name: 'Zelda' },
+    { country_code: 'US', organization_name: 'Walgreen*' },
+    { country_code: 'US', postal_code: '98101' },
+    { country_code: 'US', taxonomy_description: 'Hospitalist' },
+    { country_code: 'US', specialty: 'cardiologist' },
+  ])('accepts %j, as the registry does', async (input) => {
+    const spy = pageStub([]);
+    await contract(input);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(sentQuery(spy)).toMatchObject({
+      country_code: input.country_code,
+      address_purpose: 'LOCATION',
+    });
+  });
+
+  it.each<z.input<typeof searchProvidersTool.input>>([
+    { country_code: 'US' },
+    { country_code: 'us', state: 'WA' },
+    { country_code: 'US', provider_type: 'organization' },
+    { country_code: 'US', state: 'WA', provider_type: 'individual' },
+  ])('refuses %j, which the registry finds too broad, before a request', async (input) => {
+    const spy = pageStub([]);
+    const { error, text } = await failure(input);
+    expect(spy).not.toHaveBeenCalled();
+    expect(error.data.reason).toBe('no_search_criteria');
+    expect(error.message).toBe(
+      'country_code "US" needs a name, city, postal_code, or specialty beside it: the registry refuses it alone or with only state or provider_type.',
+    );
+    expect(error.data.recovery?.hint).toContain('a country_code other than US');
+    expect(text).toContain('a country_code other than US');
+  });
+
+  describe('notices', () => {
+    const STATE_NOTICE = (state: string) =>
+      `state "${state}" matches only practices recorded with that code in their state. Outside the US the province or region is often spelled out (e.g. "BRITISH COLUMBIA"), so dropping state can return more.`;
+    const ELSEWHERE =
+      "Some practices are recorded under another country's code, so a city search without country_code can find more.";
+    const LETTERED =
+      'The postal_code contains letters, and the registry matches a lettered postal code for only some of the practice addresses recorded with it, so providers at this code can be missing.';
+
+    it('says a state beside another country can hide practices, with and without rows', async () => {
+      const row = placedRow(1000000001, { ...VANCOUVER, state: 'BC' });
+      for (const [rows, before] of [
+        [[row], ''],
+        [
+          [],
+          `No providers matched with a practice location under country_code CA (Canada). Broaden or drop another filter. ${ELSEWHERE} `,
+        ],
+      ] as const) {
+        pageStub([...rows]);
+        const { structured, text } = await contract({ country_code: 'CA', state: 'bc' });
+        expect(structured.notice).toBe(`${before}${STATE_NOTICE('BC')}`);
+        expect(text).toContain(STATE_NOTICE('BC'));
+      }
+    });
+
+    it.each<z.input<typeof searchProvidersTool.input>>([
+      { country_code: 'US', state: 'WA', city: 'Seattle' },
+      { state: 'WA', city: 'Seattle' },
+      { country_code: 'CA', city: 'Vancouver' },
+    ])('adds no state sentence to %j', async (input) => {
+      pageStub([
+        placedRow(1000000001, { city: 'SEATTLE', state: 'WA', country_code: 'US' }),
+        placedRow(1000000002, VANCOUVER),
+      ]);
+      const { structured } = await contract(input);
+      expect(structured.notice).not.toContain('dropping state');
+    });
+
+    it.each<[z.input<typeof searchProvidersTool.input>, string]>([
+      [
+        { country_code: 'AD' },
+        `No providers matched with a practice location under country_code AD (Andorra). ${ELSEWHERE}`,
+      ],
+      [
+        { country_code: 'AD', provider_type: 'organization' },
+        `No providers matched with a practice location under country_code AD (Andorra). Broaden or drop another filter. ${ELSEWHERE}`,
+      ],
+      [
+        { country_code: 'US', last_name: 'Zzyzx' },
+        `No providers matched with a practice location under country_code US (United States). Broaden or drop another filter. ${ELSEWHERE}`,
+      ],
+      [
+        { country_code: 'CA', specialty: 'cardiologist' },
+        `No providers matched with a practice location under country_code CA (Canada). Broaden or drop another filter, and verify the specialty resolution. ${ELSEWHERE}`,
+      ],
+      [
+        { country_code: 'uk', city: 'Leeds' },
+        `country_code "uk" was searched as "GB". No providers matched with a practice location under country_code GB (Great Britain). Broaden or drop another filter. ${ELSEWHERE}`,
+      ],
+    ])('answers an empty page of %j by its country', async (input, notice) => {
+      pageStub([]);
+      const { structured, text } = await contract(input);
+      expect(structured.notice).toBe(notice);
+      expect(text).toContain(ELSEWHERE);
+      expect(text).not.toContain('state-only');
+    });
+
+    it('keeps the skip notice for an empty later page', async () => {
+      pageStub([]);
+      const { structured } = await contract({ country_code: 'GB', skip: 200 });
+      expect(structured.notice).toMatch(/^No providers at skip 200\./);
+      expect(structured.notice).not.toContain('No providers matched');
+    });
+
+    it('sends a lettered postal code to a city search in the same country', async () => {
+      pageStub([]);
+      const { structured, text } = await contract({ country_code: 'CA', postal_code: 'V6H3N1' });
+      expect(structured.notice).toBe(
+        `No providers matched. ${LETTERED} To reach them all, search by country_code and the practice city without postal_code.`,
+      );
+      expect(text).toContain('search by country_code and the practice city');
+    });
+
+    it('says it once about state when a lettered postal code comes with one', async () => {
+      pageStub([]);
+      const { structured } = await contract({
+        country_code: 'CA',
+        state: 'BC',
+        postal_code: 'V6H3N1',
+      });
+      expect(structured.notice).toBe(
+        `No providers matched. ${LETTERED} To reach them all, search by country_code and the practice city without postal_code. ${STATE_NOTICE('BC')}`,
+      );
+    });
+  });
+
+  describe('past the first page', () => {
+    const TIJUANA = { city: 'TIJUANA', state: 'BC', postal_code: '22000', country_code: 'MX' };
+    const page = (place: RecordedPlace) =>
+      Array.from({ length: 200 }, (_, i) => placedRow(1000000000 + i, place));
+    const UNREACHED =
+      'Practice addresses whose postal code is blank, or has a letter, space, or hyphen in a position the split adds, are not reached this way';
+
+    it('names the next page of a country alone', async () => {
+      pageStub(page(TIJUANA));
+      const { structured } = await contract({ country_code: 'MX', limit: 200 });
+      expect(structured.nextPage).toEqual({ skip: 200, limit: 200 });
+      expect(structured.notice).toContain('the next page is skip 200 (limit 200)');
+    });
+
+    it('continues the terminal window by postal code, saying what that misses abroad', async () => {
+      pageStub(page(TIJUANA));
+      const { structured, text } = await contract({ country_code: 'MX', skip: 1000, limit: 200 });
+      expect(structured.continuationPostalCodes).toHaveLength(100);
+      for (const surface of [structured.notice, text]) {
+        expect(surface).toContain(
+          're-run the same arguments once per postal_code in continuationPostalCodes',
+        );
+        expect(surface).toContain(
+          `${UNREACHED}. In a country whose postal codes start with a letter, such as Canada, that is nearly every address: narrow by city, name, specialty, or provider_type instead.`,
+        );
+        expect(surface).not.toContain('most are outside the US');
+      }
+    });
+
+    it('says nothing of other countries at the terminal window of a US search', async () => {
+      pageStub(page({ city: 'SEATTLE', state: 'WA', postal_code: '98101', country_code: 'US' }));
+      const { structured } = await contract({
+        country_code: 'US',
+        last_name: 'Smith',
+        skip: 1000,
+        limit: 200,
+      });
+      expect(structured.notice?.endsWith(`${UNREACHED}.`)).toBe(true);
+    });
+  });
+
+  it('combines with a resolved specialty, the forms text accepts, and an official search', async () => {
+    const CARDIOLOGIST = {
+      ...PRIMARY_CA,
+      taxonomies: [
+        { code: '207RC0000X', desc: 'Internal Medicine, Cardiovascular Disease', primary: true },
+      ],
+    };
+    const specialty = pageStub([CARDIOLOGIST, PRIMARY_CA]);
+    const resolved = await contract({
+      specialty: 'cardiologist',
+      city: 'Vancouver*',
+      country_code: 'CA',
+    });
+    expect(sentQuery(specialty)).toMatchObject({
+      taxonomy_description: 'Cardiovascular Disease',
+      city: 'Vancouver*',
+      country_code: 'CA',
+    });
+    expect(resolved.structured.providers).toHaveLength(1);
+    expect(resolved.structured.notice).toContain('1 row(s) holding no resolved taxonomy code');
+
+    const quebec = { city: 'QUEBEC', state: 'QC', country_code: 'CA' };
+    const accented = pageStub([placedRow(1000000001, quebec)]);
+    const respelled = await contract({ city: 'Québec', country_code: 'CA' });
+    expect(sentQuery(accented)).toMatchObject({ city: 'Quebec', country_code: 'CA' });
+    expect(respelled.structured.providers).toHaveLength(1);
+
+    const official = pageStub([
+      {
+        ...PRIMARY_CA,
+        enumeration_type: 'NPI-2',
+        basic: {
+          organization_name: 'VANCOUVER CLINIC',
+          authorized_official_last_name: 'SMITH',
+          status: 'A',
+        },
+      },
+    ]);
+    const named = await contract({
+      name_role: 'authorized_official',
+      last_name: 'Smith',
+      country_code: 'CA',
+    });
+    expect(sentQuery(official)).toMatchObject({ name_purpose: 'AO', country_code: 'CA' });
+    expect(named.structured.providers).toMatchObject([
+      { countryCode: 'CA', authorizedOfficial: { name: 'SMITH' } },
+    ]);
+  });
+});
+
+// ── State codes inside a longer recorded state ───────────────────────────────
+
+describe('searchProvidersTool state recorded with more than its code', () => {
+  // Live 2026-12-28: the registry returns each of these for the code beside it.
+  it.each([
+    ['CA', 'BC', 'BRITISH COLUMBIA (BC)'],
+    ['CA', 'ON', 'ONTARIO (ON)'],
+    ['MX', 'BC', 'TIJUANA BC'],
+    ['IN', 'MH', 'MAHARESHTRA(MH)'],
+    ['JP', 'AP', 'APO AP'],
+    ['JP', 'AP', 'FPO, AP, JAPAN'],
+    ['KR', 'AP', 'FPO-AP'],
+    ['UM', 'PR', 'PR - PUERTO RICO'],
+    ['UM', 'AK', 'AK- ALASKA'],
+  ])(
+    'with country %s, keeps a row the registry matched to %s through %j',
+    async (country, state, recorded) => {
+      const place = { city: 'PLACE', state: recorded, country_code: country };
+      pageStub([
+        placedRow(1000000001, place),
+        placedRow(1000000002, { city: 'ELSEWHERE', state: 'WA', country_code: 'US' }, [
+          { address_purpose: 'LOCATION', ...place },
+        ]),
+      ]);
+      const { structured, text } = await contract({ city: 'Place', state, country_code: country });
+      expect(structured.providers).toMatchObject([
+        { state: recorded },
+        { state: 'WA', matchedLocation: { state: recorded } },
+      ]);
+      expect(structured.notice).not.toContain('requested location');
+      expect(text).toContain('1000000001');
+    },
+  );
+
+  // Live 2026-12-28: last_name Garcia with state DE returns 19 Delaware rows and this Mexican one.
+  it.each([
+    ['DE', 'ESTADO DE MEXICO', 'MX'],
+    ['DE', 'ILE-DE-FRANCE', 'FR'],
+    ['LA', 'LA PAZ', 'MX'],
+    ['CO', 'CO. DUBLIN', 'IE'],
+    ['AL', 'AL-ASIMAH', 'KW'],
+  ])(
+    'with no country, %s is the US state and not a word of %j',
+    async (state, recorded, country) => {
+      pageStub([
+        placedRow(1000000001, { city: 'DOVER', state, country_code: 'US' }),
+        placedRow(1000000002, { city: 'ELSEWHERE', state: recorded, country_code: country }),
+      ]);
+      const { structured } = await contract({ last_name: 'Garcia', state });
+      expect(structured.providers).toMatchObject([{ npi: '1000000001', state }]);
+      expect(structured.notice).toContain('1 out-of-location row(s)');
+    },
+  );
+
+  // Live 2026-12-28: CA + BR and KR + RO return nothing, so letters inside a word don't match.
+  it.each([
+    ['CA', 'BR', 'BRITISH COLUMBIA'],
+    ['KR', 'RO', 'REPUBLIC OF KOREA'],
+    ['JP', 'AP', 'APO'],
+    ['US', 'WA', 'IOWA'],
+    ['US', 'WA', undefined],
+  ])('with country %s, drops a row for %s recorded as %j', async (country, state, recorded) => {
+    pageStub([
+      placedRow(1000000001, {
+        city: 'PLACE',
+        country_code: country,
+        ...(recorded ? { state: recorded } : {}),
+      }),
+    ]);
+    const { structured } = await contract({ city: 'Place', state, country_code: country });
+    expect(structured.providers).toEqual([]);
+    expect(structured.notice).toContain('none were in the requested location');
+  });
+});
+
+// ── #79: registration dates and parent organization ──────────────────────────
+// https://github.com/cyanheads/npi-providers-mcp-server/issues/79
+
+describe('searchProvidersTool include registration (#79)', () => {
+  /** An organization row with these `basic` fields; names and dates below are live (2026-12-28). */
+  const organization = (npi: number, basic: Record<string, unknown>) => ({
+    number: npi,
+    enumeration_type: 'NPI-2',
+    basic: { status: 'A', ...basic },
+    taxonomies: [
+      { code: '261QM0801X', desc: 'Clinic/Center, Mental Health', primary: true },
+      { code: '261QM2800X', desc: 'Clinic/Center, Methadone Clinic', primary: false },
+    ],
+    addresses: [
+      {
+        address_purpose: 'LOCATION',
+        address_1: '175 PHILPOT LANE',
+        city: 'BEAVER',
+        state: 'WV',
+        postal_code: '25813',
+        country_code: 'US',
+      },
+    ],
+  });
+  const BECKLEY = organization(1043229594, {
+    organization_name: 'BECKLEY TREATMENT CENTER, LLC',
+    organizational_subpart: 'YES',
+    parent_organization_legal_business_name: 'ACADIA HEALTHCARE COMPANY, INC.',
+    enumeration_date: '2006-08-05',
+    last_updated: '2024-10-25',
+    certification_date: '2024-10-25',
+  });
+  const query = { taxonomy_description: 'Methadone Clinic', state: 'WV' };
+
+  it('adds the dates, flag and parent on both surfaces, in one unchanged request', async () => {
+    const compactSpy = pageStub([BECKLEY]);
+    const compact = await contract(query);
+    expect(await contract({ ...query, include: [] })).toEqual(compact);
+    expect(JSON.stringify(compact)).not.toMatch(/2006-08-05|2024-10-25|ACADIA|subpart/i);
+
+    const spy = pageStub([BECKLEY]);
+    const { structured, text } = await contract({ ...query, include: ['registration'] });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(sentQuery(spy)).toEqual(sentQuery(compactSpy));
+    expect(structured.providers).toEqual([
+      {
+        ...compact.structured.providers[0],
+        enumerationDate: '2006-08-05',
+        lastUpdated: '2024-10-25',
+        organizationalSubpart: 'YES',
+        parentOrganizationLegalBusinessName: 'ACADIA HEALTHCARE COMPANY, INC.',
+      },
+    ]);
+    expect(text).toMatch(
+      /^\*\*Enumerated:\*\* 2006-08-05 \| \*\*Last updated:\*\* 2024-10-25 \| \*\*Organizational subpart:\*\* YES$/m,
+    );
+    expect(text).toMatch(/^\*\*Parent organization:\*\* ACADIA HEALTHCARE COMPANY, INC\.$/m);
+  });
+
+  it.each([
+    [
+      'keeps a parent beside a NO flag',
+      1922504364,
+      {
+        organization_name: "ST LUKE'S MEDICAL GROUP OF LOUISIANA, LLC",
+        organizational_subpart: 'NO',
+        parent_organization_legal_business_name: 'WOODLAKE MANAGEMENT, LLC',
+      },
+      {
+        organizationalSubpart: 'NO',
+        parentOrganizationLegalBusinessName: 'WOODLAKE MANAGEMENT, LLC',
+      },
+    ],
+    [
+      'adds none beside a YES flag without one',
+      1093985699,
+      { organization_name: 'OXYOASIS, LLC', organizational_subpart: 'YES' },
+      { organizationalSubpart: 'YES' },
+    ],
+    [
+      'trims the edges alone',
+      1316111800,
+      {
+        organization_name: "ST LUKE'S HEALTH CARE CENTER",
+        parent_organization_legal_business_name: 'CALIFORNIA PACIFIC MEDICAL CENTER ',
+      },
+      { parentOrganizationLegalBusinessName: 'CALIFORNIA PACIFIC MEDICAL CENTER' },
+    ],
+    [
+      'keeps a parent equal to the name',
+      1821751462,
+      {
+        organization_name: 'BIGHORN VALLEY HEALTH CENTER, INCORPORATED',
+        parent_organization_legal_business_name: 'BIGHORN VALLEY HEALTH CENTER, INCORPORATED',
+      },
+      { parentOrganizationLegalBusinessName: 'BIGHORN VALLEY HEALTH CENTER, INCORPORATED' },
+    ],
+    [
+      'omits a blank parent',
+      1000000001,
+      { organization_name: 'CLINIC', parent_organization_legal_business_name: '  ' },
+      {},
+    ],
+  ])('%s', async (_label, npi, basic, expected) => {
+    pageStub([organization(npi, basic)]);
+    const { structured, text } = await contract({ ...query, include: ['registration'] });
+    const { organizationalSubpart, parentOrganizationLegalBusinessName } =
+      structured.providers[0] ?? {};
+    expect(
+      Object.fromEntries(
+        Object.entries({ organizationalSubpart, parentOrganizationLegalBusinessName }).filter(
+          ([, value]) => value !== undefined,
+        ),
+      ),
+    ).toEqual(expected);
+    expect(text.includes('**Parent organization:**')).toBe(
+      'parentOrganizationLegalBusinessName' in expected,
+    );
+    expect(text).not.toContain('undefined');
+  });
+
+  it('gives an individual its dates alone, and a row without any no line', async () => {
+    pageStub([
+      {
+        ...ROW,
+        basic: { ...ROW.basic, enumeration_date: '2006-05-23', last_updated: '2021-02-10' },
+      },
+      { ...ROW, number: 1245792779 },
+    ]);
+    const { structured, text } = await contract({ last_name: 'Abate', include: ['registration'] });
+    expect(structured.providers[0]).toMatchObject({
+      enumerationDate: '2006-05-23',
+      lastUpdated: '2021-02-10',
+    });
+    expect(Object.keys(structured.providers[1] ?? {})).not.toContain('enumerationDate');
+    expect(JSON.stringify(structured)).not.toMatch(/organizationalSubpart|parentOrganization/);
+    expect(text.match(/\*\*Enumerated:\*\*/g)).toHaveLength(1);
+    expect(text).toMatch(/^\*\*Enumerated:\*\* 2006-05-23 \| \*\*Last updated:\*\* 2021-02-10$/m);
+    expect(text).not.toContain('subpart');
+  });
+
+  it('combines with address and taxonomies on an official search kept on a secondary practice', async () => {
+    pageStub([
+      {
+        ...BECKLEY,
+        basic: { ...BECKLEY.basic, authorized_official_last_name: 'FARLEY' },
+        practiceLocations: [
+          {
+            address_purpose: 'LOCATION',
+            address_1: '2 MAIN ST',
+            city: 'TORONTO',
+            state: 'ON',
+            country_code: 'CA',
+          },
+        ],
+      },
+    ]);
+    const { structured, text } = await contract({
+      name_role: 'authorized_official',
+      last_name: 'Farley',
+      country_code: 'CA',
+      include: ['registration', 'address', 'taxonomies'],
+    });
+    expect(structured.providers).toMatchObject([
+      {
+        authorizedOfficial: { name: 'FARLEY' },
+        countryCode: 'US',
+        matchedLocation: { city: 'TORONTO', countryCode: 'CA' },
+        practiceAddress: { line1: '2 MAIN ST', city: 'TORONTO', countryCode: 'CA' },
+        taxonomies: [{ code: '261QM0801X' }, { code: '261QM2800X' }],
+        enumerationDate: '2006-08-05',
+        lastUpdated: '2024-10-25',
+        organizationalSubpart: 'YES',
+        parentOrganizationLegalBusinessName: 'ACADIA HEALTHCARE COMPANY, INC.',
+      },
+    ]);
+    expect(text).toContain('**Parent organization:** ACADIA HEALTHCARE COMPANY, INC.');
+    expect(text).toContain('**Practice address:** 2 MAIN ST, TORONTO, ON (country CA)');
+  });
+});
+
+// ── Tabs and line breaks in pasted text ──────────────────────────────────────
+
+describe('searchProvidersTool tabs and line breaks inside a value', () => {
+  it('searches each run of them as one space in every text field, and says so', async () => {
+    const spy = pageStub([]);
+    const { structured, text } = await contract({
+      name_role: 'authorized_official',
+      last_name: 'Smith\tJones',
+      organization_name: "Seattle \r\n\t Children's*",
+      city: 'New\nYork',
+      taxonomy_description: 'Family\u2028Medicine',
+    });
+    expect(sentQuery(spy)).toMatchObject({
+      last_name: 'Smith Jones',
+      organization_name: "Seattle Children's*",
+      city: 'New York',
+      taxonomy_description: 'Family Medicine',
+    });
+    for (const sentence of [
+      'last_name "Smith\\tJones" was searched as "Smith Jones".',
+      `organization_name "Seattle \\r\\n\\t Children's*" was searched as "Seattle Children's*".`,
+      'city "New\\nYork" was searched as "New York".',
+      `taxonomy_description "Family\u2028Medicine" was searched as "Family Medicine".`,
+    ]) {
+      expect(structured.notice).toContain(sentence);
+    }
+    expect(text).toContain('was searched as "New York".');
   });
 });
 
@@ -1823,7 +3137,7 @@ describe('searchProvidersTool next page (#12)', () => {
     expect(structured.notice).toBeUndefined();
   });
 
-  it('an empty page past the end says the matches end before that skip', async () => {
+  it('an empty page past the end names that skip', async () => {
     pageStub([]);
     const { structured, text } = await contract({ last_name: 'Smith', skip: 20, limit: 10 });
     expect(structured.providers).toEqual([]);
@@ -2184,11 +3498,11 @@ describe('searchProvidersTool postal_code shapes (#42)', () => {
   );
 
   it('keeps the declared recovery for a registry field error on another field', async () => {
-    fieldErrorStub('first_name', '03', 'Wildcards require at least two leading characters');
-    const { error, text } = await failure({ first_name: 'J*', postal_code: '98105' });
+    fieldErrorStub('first_name', '05', 'Field contains special character(s)');
+    const { error, text } = await failure({ first_name: '李', postal_code: '98105' });
     expect(error.data.reason).toBe('invalid_search_field');
     expect(error.data.recovery?.hint).toBe(
-      'Read the field error; wildcards need at least 2 leading characters and state needs a companion filter.',
+      'Read the field error and resend that field: a wildcard is "*" at the end of a value after at least 2 characters, a name or city needs a letter or digit, and state needs a companion filter.',
     );
     expect(text).toContain('state needs a companion filter');
     expect(text).not.toContain('ddddd-dddd');
@@ -2573,6 +3887,280 @@ describe('searchProvidersTool taxonomy descriptions the registry leaves blank (#
     const { structured, text } = await contract({ last_name: 'Surgeon', limit: 5 });
     expect(structured.providers[0]?.primaryTaxonomy).toEqual({ code: '207RX9999X' });
     expect(text).toMatch(/^\*\*Primary specialty:\*\* Unknown \(207RX9999X\)$/m);
+  });
+});
+
+// ── #74: an empty page is not a global miss ──────────────────────────────────
+// https://github.com/cyanheads/npi-providers-mcp-server/issues/74
+
+describe('searchProvidersTool empty pages (#74)', () => {
+  const cardiology = (npi: number) =>
+    taxonomyRow(npi, [
+      { code: '207RC0000X', desc: 'Internal Medicine, Cardiovascular Disease', primary: true },
+    ]);
+  const page = (count: number) =>
+    Array.from({ length: count }, (_, index) => cardiology(1000000000 + index));
+  const noneInLocation = (count: number) =>
+    `${count} provider(s) on this page matched, but none were in the requested location: no provider's practice location matches every requested location field on its own.`;
+  const NO_MATCH =
+    "No providers matched. The registry matches a specialty filter as a case-insensitive prefix of a taxonomy's classification or specialization, and rejects state-only searches — try broadening, verifying the specialty resolution, or pairing state with a name/city.";
+  const firstLine = (text: string) => text.split('\n')[0];
+
+  it.each<[string, z.input<typeof searchProvidersTool.input>, string]>([
+    ['no match', { last_name: 'Zzzqqxw' }, NO_MATCH],
+    ['a resolved specialty', { specialty: 'cardiologist', city: 'Nome' }, NO_MATCH],
+    [
+      'an exact partial ZIP',
+      { taxonomy_description: 'Family Medicine', postal_code: '981' },
+      'No providers matched. postal_code 981 was matched exactly, so',
+    ],
+    [
+      'a lettered postal code',
+      { postal_code: 'V6B1A1' },
+      'No providers matched. The postal_code contains letters, and',
+    ],
+  ])('%s at skip 0 opens neutrally and keeps its no-match notice', async (_, input, notice) => {
+    pageStub([]);
+    const { structured, text } = await contract(input);
+    expect(structured.providers).toEqual([]);
+    expect(firstLine(text)).toBe('No providers on this page.');
+    expect(structured.notice?.startsWith(notice)).toBe(true);
+    expect(text).toContain(notice);
+    expect(structured).not.toHaveProperty('truncated');
+    expect(structured).not.toHaveProperty('nextPage');
+  });
+
+  it.each<z.input<typeof searchProvidersTool.input>>([
+    { first_name: 'Qqq', last_name: 'Zzzqqxw', skip: 5 },
+    { taxonomy_description: 'Family Medicine', postal_code: '981', skip: 5 },
+    { specialty: 'cardiologist', skip: 5 },
+    { postal_code: 'V6B1A1', skip: 5 },
+  ])(
+    'an empty registry page at a nonzero skip is described only at that offset: %j',
+    async (input) => {
+      pageStub([]);
+      const { structured, text } = await contract(input);
+      const notice =
+        'No providers at skip 5. The registry gives no match total, so this can be past the last match, or the search can match nothing: lower skip, or omit it to page from the start.';
+      expect(firstLine(text)).toBe('No providers on this page.');
+      expect(structured.notice?.startsWith(notice)).toBe(true);
+      expect(structured.notice).not.toMatch(/matches end before|No providers matched/);
+      expect(structured.notice?.includes('postal_code contains letters')).toBe(
+        input.postal_code === 'V6B1A1',
+      );
+      expect(text).toContain(notice);
+    },
+  );
+
+  it('a full page filtered to zero by location points at the next page, not at the location', async () => {
+    pageStub(page(1));
+    const { structured, text } = await contract({
+      specialty: 'cardiologist',
+      city: 'Tacoma',
+      limit: 1,
+      skip: 3,
+    });
+    expect(firstLine(text)).toBe('No providers on this page.');
+    expect(structured).toMatchObject({
+      providers: [],
+      shown: 0,
+      truncated: true,
+      nextPage: { skip: 4, limit: 1 },
+    });
+    for (const surface of [structured.notice ?? '', text]) {
+      expect(surface).toContain(noneInLocation(1));
+      expect(surface).not.toMatch(/broaden|drop the location/i);
+      expect(surface).toContain('the next page is skip 4 (limit 1)');
+    }
+  });
+
+  it.each([
+    [0, ' Broaden or drop the location.'],
+    [
+      20,
+      ' No later page exists, so unless earlier pages showed some, broaden or drop the location.',
+    ],
+  ])(
+    'a short page at skip %i filtered to zero by location advises on the location',
+    async (skip, advice) => {
+      pageStub(page(2));
+      const { structured, text } = await contract({
+        specialty: 'cardiologist',
+        city: 'Tacoma',
+        skip,
+      });
+      expect(firstLine(text)).toBe('No providers on this page.');
+      expect(structured).not.toHaveProperty('nextPage');
+      expect(structured.notice).toBe(`${noneInLocation(2)}${advice}`);
+      expect(text).toContain(advice.trim());
+    },
+  );
+
+  it.each([
+    [undefined, 100, 'To continue, re-run the same arguments once per postal_code'],
+    ['98*', 11, 'To continue, re-run the same arguments once per postal_code'],
+    ['98402', 0, 'No postal split remains: postal_code 98402 is already a full 5-digit ZIP'],
+  ])(
+    'the terminal window filtered to zero at postal_code %s gives its own advice, not to broaden',
+    async (postal_code, values, advice) => {
+      pageStub(page(200));
+      const { structured, text } = await contract({
+        specialty: 'cardiologist',
+        city: 'Tacoma',
+        postal_code,
+        skip: 1000,
+        limit: 200,
+      });
+      expect(firstLine(text)).toBe('No providers on this page.');
+      expect(structured).toMatchObject({ providers: [], shown: 0, truncated: true });
+      expect(structured).not.toHaveProperty('nextPage');
+      expect(structured.continuationPostalCodes).toHaveLength(values);
+      expect(structured.notice).toContain(noneInLocation(200));
+      expect(structured.notice).toContain(advice);
+      expect(structured.notice).not.toMatch(/broaden|drop the location/i);
+    },
+  );
+
+  it.each([
+    [1, { skip: 1, limit: 1 }],
+    [10, undefined],
+  ])('a page of limit %i filtered to zero by resolved code says so', async (limit, next) => {
+    pageStub(page(1));
+    const { structured, text } = await contract({ taxonomy_description: '207RH0000X', limit });
+    expect(structured.providers).toEqual([]);
+    expect(structured.nextPage).toEqual(next);
+    expect(structured.truncated).toBe(next ? true : undefined);
+    expect(structured.shown).toBe(next ? 0 : undefined);
+    expect(firstLine(text)).toBe('No providers on this page.');
+    expect(structured.notice).toMatch(
+      /^1 row\(s\) matched appliedTaxonomyDescription, but none holds a resolved taxonomy code, so none is shown/,
+    );
+    expect(structured.notice).not.toMatch(/broaden|No providers matched/i);
+  });
+
+  it('a page emptied by both filters counts each drop against its own filter', async () => {
+    const elsewhere = {
+      ...cardiology(1000000001),
+      addresses: [
+        { address_purpose: 'LOCATION', city: 'PORTLAND', state: 'OR', postal_code: '972010000' },
+      ],
+    };
+    pageStub([cardiology(1000000000), elsewhere]);
+    const { structured, text } = await contract({
+      taxonomy_description: '207RH0000X',
+      city: 'Seattle',
+    });
+    expect(structured.providers).toEqual([]);
+    expect(firstLine(text)).toBe('No providers on this page.');
+    expect(structured.notice).toMatch(/^1 out-of-location row\(s\)/);
+    expect(structured.notice).toContain('1 row(s) matched appliedTaxonomyDescription, but none');
+    expect(structured.notice).not.toMatch(/broaden|none were in the requested location/i);
+  });
+
+  it('a clamped limit is still reported on an empty page', async () => {
+    pageStub([]);
+    const { structured } = await contract({ last_name: 'Zzzqqxw', limit: 201, skip: 5 });
+    expect(structured.notice).toMatch(
+      /^Requested limit 201 was clamped to 200,.* No providers at skip 5\./,
+    );
+  });
+});
+
+// ── #82: the bundled NUCC release ────────────────────────────────────────────
+// https://github.com/cyanheads/npi-providers-mcp-server/issues/82
+
+describe('searchProvidersTool NUCC release (#82)', () => {
+  const LINE = '**NUCC release:** 26.1 (published 2026-07)';
+  /** The registry serves no description for 2086S0129X, so its text comes from the bundled set. */
+  const VASCULAR = { code: '2086S0129X', desc: null };
+  const PSYCH = { code: '363LP0808X', desc: 'Nurse Practitioner, Psych/Mental Health' };
+  const SURGERY = { code: '208600000X', desc: 'Surgery' };
+  const expectRelease = (
+    { structured, text }: Awaited<ReturnType<typeof contract>>,
+    present: boolean,
+  ) => {
+    if (present) {
+      expect(structured).toMatchObject({ nuccRelease: { version: '26.1', published: '2026-07' } });
+    } else expect(structured).not.toHaveProperty('nuccRelease');
+    expect(text.split('\n').filter((line) => line === LINE)).toHaveLength(present ? 1 : 0);
+    expect(text.split('NUCC release')).toHaveLength(present ? 2 : 1);
+  };
+
+  it.each([
+    { taxonomy_description: '363LP0808X' },
+    { taxonomy_description: 'Cardiovascular Disease Physician' },
+    { specialty: 'cardiologist' },
+  ])('a resolved search names it, with rows and without: %j', async (input) => {
+    pageStub([
+      taxonomyRow(1000000000, [
+        { ...PSYCH, primary: true },
+        { code: '207RC0000X', desc: 'Internal Medicine, Cardiovascular Disease' },
+      ]),
+    ]);
+    const rows = await contract(input);
+    expect(rows.structured.providers).toHaveLength(1);
+    expectRelease(rows, true);
+    pageStub([]);
+    expectRelease(await contract(input), true);
+  });
+
+  it('text sent as written names it when a row shows a NUCC description', async () => {
+    pageStub([taxonomyRow(1000000000, [{ ...VASCULAR, primary: true }])]);
+    const result = await contract({ taxonomy_description: 'Vascular Surgery', city: 'Seattle' });
+    expect(result.structured).not.toHaveProperty('resolvedTaxonomies');
+    expectRelease(result, true);
+  });
+
+  it('a name search with no specialty filter names it on the same condition', async () => {
+    pageStub([
+      taxonomyRow(1000000000, [{ ...PSYCH, primary: true }]),
+      taxonomyRow(1000000001, [{ ...VASCULAR, primary: true }]),
+    ]);
+    expectRelease(await contract({ last_name: 'Surgeon' }), true);
+    pageStub([taxonomyRow(1000000000, [{ ...PSYCH, primary: true }])]);
+    expectRelease(await contract({ last_name: 'Surgeon' }), false);
+    pageStub([]);
+    expectRelease(await contract({ last_name: 'Surgeon' }), false);
+  });
+
+  it('matchedTaxonomy adds it only when its own description is NUCC text', async () => {
+    pageStub([taxonomyRow(1000000000, [{ ...SURGERY, primary: true }, PSYCH])]);
+    const served = await contract({ taxonomy_description: 'Psych/Mental Health' });
+    expect(served.structured.providers[0]).toHaveProperty('matchedTaxonomy');
+    expectRelease(served, false);
+    pageStub([taxonomyRow(1000000000, [{ ...PSYCH, primary: true }, VASCULAR])]);
+    const filled = await contract({ taxonomy_description: 'Vascular Surgery' });
+    expect(filled.structured.providers[0]).toMatchObject({
+      primaryTaxonomy: { code: '363LP0808X' },
+      matchedTaxonomy: { code: '2086S0129X', descriptionSource: 'nucc' },
+    });
+    expectRelease(filled, true);
+  });
+
+  it('a NUCC description on a taxonomy that is not primary counts only when include lists it', async () => {
+    pageStub([taxonomyRow(1000000000, [{ ...PSYCH, primary: true }, SURGERY, VASCULAR])]);
+    expectRelease(await contract({ last_name: 'Surgeon' }), false);
+    expectRelease(await contract({ last_name: 'Surgeon', include: ['taxonomies'] }), true);
+    pageStub([taxonomyRow(1000000000, [{ ...PSYCH, primary: true }, SURGERY])]);
+    expectRelease(await contract({ last_name: 'Surgeon', include: ['taxonomies'] }), false);
+  });
+
+  it('a code the bundled set lacks shows no NUCC text, so it adds none', async () => {
+    pageStub([taxonomyRow(1000000000, [{ code: '207RX9999X', desc: null, primary: true }])]);
+    expectRelease(await contract({ last_name: 'Surgeon', include: ['taxonomies'] }), false);
+  });
+
+  it('a row the location filter dropped does not add it', async () => {
+    const dropped = {
+      ...taxonomyRow(1000000001, [{ ...VASCULAR, primary: true }]),
+      addresses: [
+        { address_purpose: 'LOCATION', city: 'PORTLAND', state: 'OR', postal_code: '972010000' },
+      ],
+    };
+    pageStub([taxonomyRow(1000000000, [{ ...PSYCH, primary: true }]), dropped]);
+    const result = await contract({ last_name: 'Surgeon', city: 'Seattle' });
+    expect(result.structured.providers.map((row) => row.npi)).toEqual(['1000000000']);
+    expectRelease(result, false);
   });
 });
 
@@ -3933,6 +5521,8 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
 
   function stubCmsForSearch(
     options: {
+      /** Answers the companion file in place of the recorded one. */
+      companion?: () => Response;
       cmsData?: Partial<Record<string, Record<string, unknown>[] | (() => Response)>>;
       cmsMeta?: Partial<Record<string, unknown | (() => Response)>>;
     } = {},
@@ -3946,11 +5536,17 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
       [CMS_DATASET_IDS.reassignments]: cmsResources.reassignments,
     };
 
+    const companionCalls: string[] = [];
     const dataCalls: string[] = [];
     const metaCalls: string[] = [];
 
     const fetchSpy = vi.fn(async (input: string | URL) => {
       const url = new URL(String(input));
+      const companion = companionResponse(url);
+      if (companion) {
+        companionCalls.push(url.href);
+        return options.companion?.() ?? companion;
+      }
       const resMatch = /\/dataset-resources\/([^/]+)$/.exec(url.pathname);
       if (resMatch?.[1]) {
         const id = decodeURIComponent(resMatch[1]);
@@ -3981,7 +5577,7 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
     });
 
     vi.stubGlobal('fetch', fetchSpy);
-    return { fetchSpy, dataCalls, metaCalls };
+    return { fetchSpy, companionCalls, dataCalls, metaCalls };
   }
 
   // Characterization: NPPES rows still emit status and skip: 1000 still succeeds
@@ -4020,10 +5616,13 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
     { group_npi: '1558408104', city: 'Spokane' },
     { group_npi: '1558408104', state: 'WA' },
     { group_npi: '1558408104', postal_code: '99204' },
+    { group_npi: '1558408104', country_code: 'US' },
+    { group_npi: '1558408104', country_code: 'PR' },
     { group_npi: '1558408104', provider_type: 'individual' },
     { group_npi: '1558408104', name_role: 'provider' },
     { group_npi: '1558408104', use_first_name_alias: false },
     { group_npi: '1558408104', include: ['address'] },
+    { group_npi: '1558408104', include: ['registration'] },
   ])('rejects group_npi combined with conflicting field %o', async (args) => {
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
@@ -4042,6 +5641,7 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
       last_name: '   ',
       city: '',
       state: '',
+      country_code: ' ',
       postal_code: ' ',
       include: [],
       limit: 20,
@@ -4094,6 +5694,40 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
     expect(text).toContain('Group Reassignment:');
   });
 
+  // https://github.com/cyanheads/npi-providers-mcp-server/issues/74
+  it.each([
+    ['a skip at its end', '1558408104', 14, 14, 'has 14 distinct clinician(s)'],
+    ['a skip past its end', '1558408104', 15, 14, 'has 14 distinct clinician(s)'],
+    ['no reassignments', '1558408104', 14, 0, 'no clinicians currently reassign'],
+    ['an unknown group', '1497711311', 14, undefined, 'No CMS Medicare Public Provider'],
+    ['individual enrollments only', '1912261025', 0, undefined, 'only individual Medicare'],
+  ] as const)(
+    'an empty roster page opens neutrally, its notice names the cause, and no NUCC release rides it: %s (#74, #82)',
+    async (_, group_npi, skip, totalCount, cause) => {
+      stubCmsForSearch(
+        totalCount === 0 ? { cmsData: { [CMS_DATASET_IDS.reassignments]: [] } } : {},
+      );
+      const { structured, text } = await contract({ group_npi, skip });
+      expect(structured.providers).toEqual([]);
+      expect(structured.totalCount).toBe(totalCount);
+      expect(text.split('\n')[0]).toBe('No providers on this page.');
+      expect(structured.notice).toContain(cause);
+      expect(text).toContain(cause);
+      expect(structured).not.toHaveProperty('truncated');
+      expect(structured).not.toHaveProperty('nextPage');
+      expect(structured).not.toHaveProperty('nuccRelease');
+    },
+  );
+
+  it('the last roster page holds the last clinician and names no NUCC release (#74, #82)', async () => {
+    stubCmsForSearch();
+    const { structured, text } = await contract({ group_npi: '1558408104', skip: 13 });
+    expect(structured.providers).toHaveLength(1);
+    expect(structured.totalCount).toBe(14);
+    expect(structured).not.toHaveProperty('nuccRelease');
+    expect(text).not.toContain('NUCC release');
+  });
+
   it('returns Arthritis Northwest clinicians with omitted status, CMS specialty, state, exact totalCount, and cmsReleases on both surfaces', async () => {
     stubCmsForSearch();
     const { structured, text } = await contract({ group_npi: '1558408104', limit: 20 });
@@ -4113,6 +5747,7 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
       name: 'Austin Brekke',
       specialty: 'Nurse Practitioner',
       state: 'WA',
+      individualEnrollments: [{ enrollmentId: 'I20220824000157', revalidationDue: 'TBD' }],
     });
     expect(structured.providers[0]).not.toHaveProperty('status');
 
@@ -4161,7 +5796,8 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
       cmsData: { [CMS_DATASET_IDS.reassignments]: syntheticRows },
     });
 
-    // Page past skip=1000 (cold load: 2 data calls, 2 meta calls)
+    // Page past skip=1000. The cold load makes 2 meta calls and 4 data calls: PPE by NPI, its one
+    // printed enrollment's clinicians, then the NPI and clinicians of the one that lists this NPI.
     const p1000 = await contract({ group_npi: '1396810701', skip: 1000, limit: 200 });
     expect(p1000.structured.providers).toHaveLength(200);
     expect(p1000.structured.providers[0]?.name).toBe('Clinician Last1000');
@@ -4169,7 +5805,7 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
     expect(p1000.structured.truncated).toBe(true);
     expect(p1000.structured.nextPage).toEqual({ skip: 1200, limit: 200 });
     expect(p1000.structured).not.toHaveProperty('continuationPostalCodes');
-    expect(spy.dataCalls).toHaveLength(2);
+    expect(spy.dataCalls).toHaveLength(4);
 
     // Final page at skip=1200 -> 0 CMS calls from BoundedCache, no nextPage
     const p1200 = await contract({ group_npi: '1396810701', skip: 1200, limit: 200 });
@@ -4178,7 +5814,7 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
     expect(p1200.structured.totalCount).toBe(1250);
     expect(p1200.structured).not.toHaveProperty('nextPage');
     expect(p1200.structured).not.toHaveProperty('truncated');
-    expect(spy.dataCalls).toHaveLength(2);
+    expect(spy.dataCalls).toHaveLength(4);
     expect(spy.metaCalls).toHaveLength(2);
 
     // skip >= totalCount -> empty + totalCount + notice, no nextPage, 0 CMS calls
@@ -4187,7 +5823,7 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
     expect(pastEnd.structured.totalCount).toBe(1250);
     expect(pastEnd.structured).not.toHaveProperty('nextPage');
     expect(pastEnd.structured.notice).toMatch(/skip 1250.*1250/i);
-    expect(spy.dataCalls).toHaveLength(2);
+    expect(spy.dataCalls).toHaveLength(4);
 
     // limit > 200 clamped with recordLimitClamp notice
     const clamped = await contract({ group_npi: '1396810701', skip: 0, limit: 250 });
@@ -4209,6 +5845,450 @@ describe('searchProvidersTool group_npi roster lookup (#68)', () => {
     expect(res.isError).toBe(true);
     expect(res.structuredContent).toMatchObject({
       error: { code: expect.any(Number) },
+    });
+  });
+
+  describe('additional NPIs (#71)', () => {
+    const PPE_LABEL = 'Medicare FFS Public Provider Enrollment Q4 2026';
+    const UNREAD =
+      'CMS prints one NPI per enrollment and lists any others in a companion file, which could not be read for: Public Provider Enrollment (enrollments). Enrollments that list a requested NPI as an additional one may be missing from these results, so an empty result does not rule one out; retry the call.';
+    const listedData = {
+      [CMS_DATASET_IDS.enrollments]: [...cmsPpe, ...ADDITIONAL_NPI_ROWS.enrollments],
+      [CMS_DATASET_IDS.reassignments]: [...cmsReassign, ...ADDITIONAL_NPI_ROWS.reassignments],
+    };
+    const stubListed = (options: Parameters<typeof stubCmsForSearch>[0] = {}) =>
+      stubCmsForSearch({ ...options, cmsData: { ...listedData, ...options.cmsData } });
+    const gone = () => new Response('gone', { status: 404 });
+
+    it('covers an enrollment printed under another NPI, named on both surfaces', async () => {
+      stubListed();
+      const { structured, text } = await contract({ group_npi: '1003001066' });
+      expect(structured.totalCount).toBe(4);
+      expect(structured.providers).toHaveLength(4);
+      expect(structured.groupEnrollments).toEqual([
+        {
+          enrollmentId: 'O20040730000639',
+          state: 'TN',
+          revalidationDue: 'TBD',
+          listedUnderNpi: '1619983285',
+        },
+        { enrollmentId: 'O20040819001179', state: 'GA', revalidationDue: '2025-11-30' },
+      ]);
+      expect(text).toContain(
+        '**Group enrollments:**\n- O20040730000639 — listed under NPI 1619983285 — TN — revalidation due date TBD\n- O20040819001179 — GA — revalidation due date 2025-11-30\n',
+      );
+      expect(structured.notice).toContain(
+        'Deduplicated 5 CMS reassignment row(s) across 2 organization enrollment(s) to 4 distinct clinician(s). CMS prints 1 of the 2 organization enrollment(s) under another NPI, which can belong to a different organization, and lists NPI 1003001066 there as an additional one (see listedUnderNpi in groupEnrollments). Each revalidation due date',
+      );
+      expect(text).toContain('CMS prints 1 of the 2 organization enrollment(s) under another NPI');
+      expect(structured.notice).not.toContain('companion file');
+    });
+
+    it('names the enrollment PPE has no row for, on every page and past the end', async () => {
+      stubListed();
+      const notice =
+        'CMS prints 1 of the 1 organization enrollment(s) under another NPI, which can belong to a different organization, and lists NPI 1225763881 there as an additional one. The main Public Provider Enrollment file has no row for O20040720000122, so the NPI printed there is unknown.';
+      const first = await contract({ group_npi: '1225763881', limit: 2 });
+      expect(first.structured.totalCount).toBe(3);
+      expect(first.structured.groupEnrollments).toEqual([
+        { enrollmentId: 'O20040720000122', state: 'DC', revalidationDue: 'TBD' },
+      ]);
+      expect(first.structured.notice).toBe(
+        `Showing 2 of 3 clinicians; next page is skip 2 (limit 2). ${notice}`,
+      );
+      const last = await contract({ group_npi: '1225763881', limit: 2, skip: 2 });
+      expect(last.structured.notice).toBe(notice);
+      const pastEnd = await contract({ group_npi: '1225763881', skip: 3 });
+      expect(pastEnd.structured.notice).toBe(
+        `No clinicians at skip 3: this group roster has 3 distinct clinician(s) — page back with a lower skip. ${notice}`,
+      );
+    });
+
+    it('says how a listed enrollment without clinicians is printed', async () => {
+      stubListed({ cmsData: { [CMS_DATASET_IDS.reassignments]: [] } });
+      const { structured } = await contract({ group_npi: '1881018208' });
+      expect(structured.totalCount).toBe(0);
+      expect(structured.notice).toBe(
+        'CMS Public Provider Enrollment lists 1 organization enrollment(s) for NPI 1881018208, but no clinicians currently reassign Medicare benefits to them in CMS Revalidation Reassignment. CMS prints 1 of the 1 organization enrollment(s) under another NPI, which can belong to a different organization, and lists NPI 1881018208 there as an additional one. groupEnrollments leaves out enrollments that no clinician reassigns benefits to: O20031103000285 (printed under NPI 1922074434).',
+      );
+    });
+
+    it('sends an NPI listed only on an individual enrollment to the NPI it is printed under', async () => {
+      stubListed();
+      const { structured } = await contract({ group_npi: '1922062512' });
+      expect(structured.providers).toEqual([]);
+      expect(structured).not.toHaveProperty('totalCount');
+      expect(structured.notice).toBe(
+        'CMS Public Provider Enrollment prints no enrollment under NPI 1922062512 and lists it as an additional NPI only on individual enrollments (no organization O* enrollments), so it has no clinician roster. npi_get_provider with include: ["medicare"] shows the NPI each one is printed under.',
+      );
+    });
+
+    it.each<[string, string, string, number]>([
+      [
+        'an NPI PPE does not print',
+        '1225763881',
+        `CMS Public Provider Enrollment prints no enrollment under NPI 1225763881. ${UNREAD}`,
+        0,
+      ],
+      [
+        'an individual NPI',
+        '1912261025',
+        `CMS Public Provider Enrollment prints NPI 1912261025 only on individual enrollments. To look up which group practices an individual clinician bills through, call npi_get_provider with include: ["groups"]. ${UNREAD}`,
+        0,
+      ],
+      ['a roster', '1558408104', UNREAD, 14],
+    ])(
+      'with the companion file unread, claims only what was read for %s, and caches nothing',
+      async (_, group_npi, notice, rows) => {
+        let unread = true;
+        const spy = stubListed({
+          companion: () => (unread ? gone() : new Response(companionCsv('enrollments'))),
+        });
+        const { structured, text } = await contract({ group_npi, limit: 20 });
+        expect(structured.providers).toHaveLength(rows);
+        expect(structured.notice).toBe(notice);
+        expect(text).toContain(UNREAD);
+        expect(structured.cmsReleases?.enrollments).toBe(PPE_LABEL);
+
+        unread = false;
+        const requests = spy.dataCalls.length;
+        const recovered = await contract({ group_npi, limit: 20 });
+        expect(spy.dataCalls.length).toBeGreaterThan(requests);
+        expect(recovered.structured.notice ?? '').not.toContain('companion file');
+      },
+    );
+
+    it('lists the clinicians and names the enrollment when the NPI printed on it cannot be read', async () => {
+      const spy = stubListed();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) =>
+          String(input).includes('ENRLMT_ID')
+            ? new Response('bad', { status: 400 })
+            : spy.fetchSpy(input),
+        ),
+      );
+      const { structured, text } = await contract({ group_npi: '1003001066' });
+      expect(structured.providers).toHaveLength(4);
+      expect(structured.groupEnrollments?.map((e) => e.listedUnderNpi)).toEqual([
+        undefined,
+        undefined,
+      ]);
+      const notice =
+        'The NPI printed on O20040730000639 could not be read from Public Provider Enrollment; retry the call to get it.';
+      expect(structured.notice).toContain(notice);
+      expect(text).toContain(notice);
+    });
+
+    it('gives only the error when PPE itself cannot be read', async () => {
+      stubListed({
+        companion: gone,
+        cmsData: { [CMS_DATASET_IDS.enrollments]: () => new Response('bad', { status: 400 }) },
+      });
+      const result = await runToolContract(searchProvidersTool, { group_npi: '1003001066' });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).not.toContain('companion');
+    });
+  });
+
+  describe('undated datasets (#76)', () => {
+    const undated = (names: string) =>
+      `CMS returned no release label for: ${names}. The results were read, but their release date is unknown; retry the call to get it.`;
+    const PPE = 'Public Provider Enrollment (enrollments)';
+    const REASSIGNMENT = 'Revalidation Reassignment (reassignments)';
+    /** Replies that carry no label. PPE's still lists its companion file. */
+    const { data } = cmsResources.enrollments as { data: { name: string }[] };
+    const unlabeled = {
+      [CMS_DATASET_IDS.enrollments]: { data: [{}, data.at(-1)] },
+      [CMS_DATASET_IDS.reassignments]: () => new Response('missing', { status: 404 }),
+    };
+
+    const BOTH = `${PPE}, ${REASSIGNMENT}`;
+    it.each<[string, z.input<typeof searchProvidersTool.input>, string, boolean]>([
+      ['a roster', { group_npi: '1558408104' }, BOTH, false],
+      ['a page past the end', { group_npi: '1558408104', skip: 14 }, BOTH, false],
+      ['a roster without clinicians', { group_npi: '1558408104' }, BOTH, true],
+      ['an NPI not in PPE', { group_npi: '1497711311' }, PPE, false],
+      ['individual enrollments only', { group_npi: '1912261025' }, PPE, false],
+    ])('names the datasets read without a label for %s', async (_, input, names, empty) => {
+      stubCmsForSearch({
+        cmsMeta: unlabeled,
+        ...(empty ? { cmsData: { [CMS_DATASET_IDS.reassignments]: [] } } : {}),
+      });
+      const { structured, text } = await contract(input);
+      expect(structured).not.toHaveProperty('cmsReleases');
+      expect(structured.notice?.endsWith(undated(names))).toBe(true);
+      expect(text).toContain(undated(names));
+      expect(structured.notice).not.toContain('companion file');
+    });
+
+    it('repeats the notice on every page of a cached roster until the label resolves', async () => {
+      const meta: Record<string, unknown> = {
+        [CMS_DATASET_IDS.reassignments]: () => new Response('missing', { status: 404 }),
+      };
+      const spy = stubCmsForSearch({ cmsMeta: meta });
+      for (const skip of [0, 5, 10]) {
+        const { structured } = await contract({ group_npi: '1558408104', limit: 5, skip });
+        expect(structured.notice).toContain(undated(REASSIGNMENT));
+        expect(Object.keys(structured.cmsReleases ?? {})).toEqual(['enrollments']);
+      }
+      expect(spy.dataCalls).toHaveLength(2);
+
+      delete meta[CMS_DATASET_IDS.reassignments];
+      const { structured } = await contract({ group_npi: '1558408104', limit: 5, skip: 10 });
+      expect(structured.cmsReleases?.reassignments).toBe(
+        'Revalidation Clinic Group Practice Reassignment Dec 2026',
+      );
+      expect(structured).not.toHaveProperty('notice');
+      expect(spy.dataCalls).toHaveLength(2);
+    });
+
+    it('gives both consequences of one failed PPE metadata reply', async () => {
+      stubCmsForSearch({
+        cmsMeta: { [CMS_DATASET_IDS.enrollments]: () => new Response('missing', { status: 404 }) },
+      });
+      const { structured } = await contract({ group_npi: '1558408104', limit: 20 });
+      expect(structured.providers).toHaveLength(14);
+      expect(structured.notice).toMatch(
+        /^CMS prints one NPI per enrollment .* could not be read for: Public Provider Enrollment \(enrollments\)\..* retry the call\. CMS returned no release label for: Public Provider Enrollment \(enrollments\)\./,
+      );
+    });
+  });
+
+  it('describes paging and notices for both kinds of search (#70)', () => {
+    const fields = searchProvidersTool.enrichment as Record<string, z.ZodType>;
+    const described = (field: string) => fields[field]?.description ?? '';
+
+    expect(described('truncated')).toMatch(
+      /^On NPPES searches, true when .* before the location and resolved-code filters ran;.* On a group_npi roster, true when clinicians remain after this page under totalCount\.$/,
+    );
+    expect(described('nextPage')).toMatch(
+      /On NPPES searches, .* when skip \+ limit passes 1000 it is skip 1000, limit 200, whose leading rows repeat .* On a group_npi roster, skip advances by limit without repeats, past 1000 as well, until totalCount is reached\.$/,
+    );
+    expect(described('continuationPostalCodes')).toMatch(
+      /^NPPES searches only, never a group_npi roster\. Present only at the terminal window \(a full page at skip 1000, limit 200\)/,
+    );
+    expect(described('notice')).toMatch(
+      /On NPPES searches: .* On a group_npi roster: why it is empty, how many reassignment rows were deduplicated, the next page, /,
+    );
+    for (const field of ['cmsReleases', 'totalCount'] as const) {
+      expect(described(field)).toContain('notice');
+    }
+  });
+
+  it('reads a blank group_npi as omitted, and still publishes and names the 10-digit form', async () => {
+    for (const group_npi of ['', ' ', ' \t\n']) {
+      const spy = pageStub([ROW]);
+      const { structured } = await contract({ group_npi, last_name: 'Abate', city: '', state: '' });
+      expect(structured.providers).toHaveLength(1);
+      expect(sentQuery(spy)).toMatchObject({ last_name: 'Abate' });
+      expect((await failure({ group_npi })).error.data.reason).toBe('no_search_criteria');
+      expect((await failure({ group_npi, last_name: 'Abate', skip: 1001 })).error.message).toMatch(
+        /1001.*1000/,
+      );
+    }
+    const published = z.toJSONSchema(searchProvidersTool.input, { io: 'input' });
+    expect(JSON.stringify(published.properties?.group_npi)).toContain('"pattern":"^\\\\d{10}$"');
+    for (const group_npi of ['155840810', '15584081040', '155840810x']) {
+      const result = await runToolContract(searchProvidersTool, { group_npi });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain('group_npi: An NPI is exactly 10 digits.');
+    }
+    // A padded or numeric NPI is repaired before validation, as it was with a single pattern.
+    stubCmsForSearch();
+    for (const group_npi of [' 1558408104 ', 1558408104]) {
+      const { structured } = await contract({ group_npi } as never);
+      expect(structured.totalCount).toBe(14);
+    }
+  });
+
+  describe('enrollments and revalidation dates (#72, #83)', () => {
+    const DATE_NOTICE =
+      'Each revalidation due date is the one CMS lists for that enrollment alone. Past dates stay listed, and CMS does not report whether the revalidation happened, so a past date shows neither a lapsed nor a completed revalidation.';
+    const MEZA_ENROLLMENTS = [
+      { enrollmentId: 'O20200715002977', state: 'ID', revalidationDue: '2026-07-31' },
+      { enrollmentId: 'O20230324002606', state: 'WA', revalidationDue: 'TBD' },
+    ];
+    const ppe = [...cmsPpe, ...loadCms<Record<string, string>[]>('several-enrollments-ppe.json')];
+    const mezaRows = loadCms<Record<string, string>[]>('meza-reassignment.json');
+    const severalRows = loadCms<Record<string, string>[]>('several-enrollments-reassignment.json');
+    const stubRows = (rows: Record<string, unknown>[]) =>
+      stubCmsForSearch({
+        cmsData: {
+          [CMS_DATASET_IDS.enrollments]: ppe,
+          [CMS_DATASET_IDS.reassignments]: rows,
+        },
+      });
+
+    interface Row {
+      individualEnrollments?: { enrollmentId: string; state?: string }[];
+      name: string;
+      npi: string;
+      state?: string;
+    }
+
+    /** One row's lines as the text renders them, under its heading. */
+    function rowLines(text: string, name: string): string[] {
+      const lines = text.split('\n');
+      const start = lines.indexOf(`### ${name}`);
+      return lines.slice(start + 1, lines.indexOf('', start));
+    }
+
+    it('finds all 26 Washington clinicians of a two-enrollment group, each enrollment printed once', async () => {
+      stubRows(mezaRows);
+      const { structured, text } = await contract({ group_npi: '1932725215', limit: 200 });
+      const rows = structured.providers as unknown as Row[];
+
+      expect(structured.totalCount).toBe(34);
+      expect(rows).toHaveLength(34);
+      expect(rows.filter((r) => r.state === 'WA')).toHaveLength(8);
+      const inWashington = rows.filter(
+        (r) => r.state === 'WA' || r.individualEnrollments?.some((e) => e.state === 'WA'),
+      );
+      expect(inWashington).toHaveLength(26);
+      expect(rows.filter((r) => r.individualEnrollments?.length === 2)).toHaveLength(18);
+
+      const ids = rows.flatMap((r) => r.individualEnrollments?.map((e) => e.enrollmentId) ?? []);
+      expect(ids).toHaveLength(52);
+      expect(text.match(/\bI\d{14}\b/g)).toEqual(ids);
+
+      expect(rowLines(text, 'Austin Brekke')).toEqual([
+        '**NPI:** 1083346050 | **Type:** individual',
+        '**CMS specialty:** Nurse Practitioner',
+        '**Location:** ID',
+        '**Enrollments:**',
+        '- I20250523002229 — ID — Nurse Practitioner — revalidation due date TBD — group enrollment O20200715002977',
+        '- I20220824000157 — WA — Nurse Practitioner — revalidation due date TBD — group enrollment O20230324002606',
+      ]);
+      expect(rowLines(text, 'Megan Beaudin')).toEqual([
+        '**NPI:** 1992492805 | **Type:** individual',
+        '**CMS specialty:** Nurse Practitioner',
+        '**Location:** ID',
+        '**Enrollment:** I20230621002213 — revalidation due date TBD — group enrollment O20200715002977',
+      ]);
+
+      expect(structured.groupEnrollments).toEqual(MEZA_ENROLLMENTS);
+      expect(text).toContain(
+        '**Group enrollments:**\n- O20200715002977 — ID — revalidation due date 2026-07-31\n- O20230324002606 — WA — revalidation due date TBD\n',
+      );
+      expect(structured.notice).toBe(
+        `Deduplicated 52 CMS reassignment row(s) across 2 organization enrollment(s) to 34 distinct clinician(s). ${DATE_NOTICE}`,
+      );
+      expect(text).toContain(`> ${structured.notice}`);
+    });
+
+    it('names every group enrollment an individual enrollment reassigns to', async () => {
+      stubRows(severalRows);
+      const { structured, text } = await contract({ group_npi: '1841693215' });
+      expect(structured.groupEnrollments).toHaveLength(4);
+      expect(structured.providers[0]?.individualEnrollments).toHaveLength(3);
+      expect(rowLines(text, 'Jana Dreyzehner').slice(3)).toEqual([
+        '**Enrollments:**',
+        '- I20131118000429 — TN — Psychiatry — revalidation due date TBD — group enrollments O20150401001576, O20201015002427',
+        '- I20230801003534 — NM — Psychiatry — revalidation due date TBD — group enrollment O20230605001204',
+        '- I20230831001134 — NC — Psychiatry — revalidation due date TBD — group enrollment O20230814003548',
+      ]);
+    });
+
+    it('leaves groupEnrollmentIds off a roster with one group enrollment', async () => {
+      stubRows(severalRows);
+      const { structured, text } = await contract({ group_npi: '1326005851' });
+      expect(structured.groupEnrollments).toEqual([
+        { enrollmentId: 'O20040212000971', state: 'WA', revalidationDue: '2027-01-31' },
+      ]);
+      expect(structured.providers).toEqual([
+        {
+          npi: '1083346050',
+          type: 'individual',
+          name: 'Austin Brekke',
+          specialty: 'Nurse Practitioner',
+          state: 'WA',
+          individualEnrollments: [{ enrollmentId: 'I20220824000157', revalidationDue: 'TBD' }],
+        },
+      ]);
+      expect(rowLines(text, 'Austin Brekke').at(-1)).toBe(
+        '**Enrollment:** I20220824000157 — revalidation due date TBD',
+      );
+      expect(text).toContain(
+        '**Group enrollment:** O20040212000971 — WA — revalidation due date 2027-01-31\n',
+      );
+      expect(structured.notice).toBe(DATE_NOTICE);
+    });
+
+    it('repeats groupEnrollments on every page and past the end, with one notice for all the guidance', async () => {
+      const spy = stubRows(mezaRows);
+      const seen: string[] = [];
+      let skip: number | undefined = 0;
+      while (skip !== undefined) {
+        const { structured } = await contract({ group_npi: '1932725215', limit: 15, skip });
+        expect(structured.groupEnrollments).toEqual(MEZA_ENROLLMENTS);
+        expect(structured.notice).toContain(DATE_NOTICE);
+        seen.push(...(structured.providers as unknown as Row[]).map((r) => r.npi));
+        skip = structured.nextPage?.skip;
+      }
+      expect(seen).toHaveLength(34);
+      expect(new Set(seen).size).toBe(34);
+
+      const pastEnd = await contract({ group_npi: '1932725215', skip: 34 });
+      expect(pastEnd.structured.providers).toEqual([]);
+      expect(pastEnd.structured.groupEnrollments).toEqual(MEZA_ENROLLMENTS);
+      expect(pastEnd.structured.notice).toBe(
+        `No clinicians at skip 34: this group roster has 34 distinct clinician(s) — page back with a lower skip. ${DATE_NOTICE}`,
+      );
+      expect(pastEnd.text).toContain('- O20200715002977 — ID — revalidation due date 2026-07-31');
+      expect(spy.dataCalls).toHaveLength(2);
+
+      const clamped = await contract({ group_npi: '1932725215', limit: 250 });
+      expect(clamped.structured.notice).toBe(
+        `Requested limit 250 was clamped to 200, the maximum page size. Deduplicated 52 CMS reassignment row(s) across 2 organization enrollment(s) to 34 distinct clinician(s). ${DATE_NOTICE}`,
+      );
+    });
+
+    it('gives the date caveat only on a page that lists a date', async () => {
+      const rows = cmsReassign.filter((r) => r['Group Enrollment ID'] === 'O20040317000253');
+      stubRows(
+        rows.map((r) =>
+          r['Individual NPI'] === '1356571087' ? { ...r, 'Individual Due Date': '09/30/2023' } : r,
+        ),
+      );
+      // Fourteen clinicians under a TBD group enrollment; the last one, Wright, has a date.
+      const first = await contract({ group_npi: '1558408104', limit: 13 });
+      expect(first.structured.notice).toBe(
+        'Showing 13 of 14 clinicians; next page is skip 13 (limit 13).',
+      );
+      const last = await contract({ group_npi: '1558408104', limit: 13, skip: 13 });
+      expect(last.structured.providers[0]?.individualEnrollments).toEqual([
+        { enrollmentId: 'I20170504002057', revalidationDue: '2023-09-30' },
+      ]);
+      expect(last.text).toContain('I20170504002057 — revalidation due date 2023-09-30');
+      expect(last.structured.notice).toBe(DATE_NOTICE);
+    });
+
+    it('omits groupEnrollments when no enrollment has rows, and lists one whose rows name no clinician', async () => {
+      stubRows(mezaRows);
+      for (const group_npi of ['1497711311', '1912261025', '1558408104']) {
+        const { structured, text } = await contract({ group_npi });
+        expect(structured.providers).toEqual([]);
+        expect(structured).not.toHaveProperty('groupEnrollments');
+        expect(text).not.toContain('Group enrollment');
+      }
+
+      initCmsDataService();
+      stubRows([{ ...mezaRows[0], 'Individual NPI': '' }]);
+      const { structured, text } = await contract({ group_npi: '1932725215' });
+      expect(structured.totalCount).toBe(0);
+      expect(structured.groupEnrollments).toHaveLength(1);
+      expect(structured.notice).toMatch(/no clinicians currently reassign/);
+      expect(text).toContain('**Group enrollment:** O2');
+    });
+
+    it('never puts enrollments on an NPPES search', async () => {
+      pageStub([ROW]);
+      const { structured, text } = await contract({ last_name: 'Abate' });
+      expect(structured.providers).toHaveLength(1);
+      expect(structured.providers[0]).not.toHaveProperty('individualEnrollments');
+      expect(structured).not.toHaveProperty('groupEnrollments');
+      expect(text).not.toMatch(/enrollment/i);
     });
   });
 });

@@ -34,6 +34,12 @@ export const MEDICARE_DATASET_KEYS = [
 /** Keys identifying the four Medicare participation datasets. */
 export type MedicareDatasetKey = (typeof MEDICARE_DATASET_KEYS)[number];
 
+/** Datasets that print one NPI per enrollment and list the others in a companion file. */
+export const COMPANION_DATASET_KEYS = ['enrollments', 'revocations'] as const;
+
+/** Keys identifying the datasets that have a companion file. */
+export type CompanionDatasetKey = (typeof COMPANION_DATASET_KEYS)[number];
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Raw CMS Data API row shapes (sparse upstream strings)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -129,6 +135,8 @@ export interface RawCmsReassignmentRow extends Record<string, unknown> {
 export interface MedicareEnrollment {
   /** `false` when `PROVIDER_TYPE_CD` starts with `"33"` (order/refer only); omitted if blank. */
   canBill?: boolean;
+  /** The NPI CMS prints, when the enrollment lists the requested one as an additional NPI. */
+  listedUnderNpi?: string;
   state?: string;
   type?: string;
 }
@@ -156,6 +164,8 @@ export interface MedicareOptOut {
 export interface MedicareRevocation {
   barEndDate?: string;
   effectiveDate?: string;
+  /** The NPI CMS prints, when the enrollment lists the requested one as an additional NPI. */
+  listedUnderNpi?: string;
   reason?: string;
   state?: string;
   type?: string;
@@ -182,27 +192,55 @@ export interface CmsReleases {
   revocations?: string;
 }
 
+/** One of a clinician's Medicare enrollments, as Revalidation Reassignment lists it. */
+export interface IndividualEnrollment {
+  /** `Individual Enrollment ID`. */
+  enrollmentId: string;
+  /** Group enrollments it reassigns to; only on a roster that spans several. */
+  groupEnrollmentIds?: string[];
+  /** `Individual Due Date` as `YYYY-MM-DD`, or `TBD`; omitted when blank. */
+  revalidationDue?: string;
+  /** `Individual Specialty Description`; only when the listed enrollments differ in state or specialty. */
+  specialty?: string;
+  /** `Individual State Code`; only when the listed enrollments differ in state or specialty. */
+  state?: string;
+}
+
+/** One of an organization's Medicare enrollments that clinicians reassign benefits to. */
+export interface GroupEnrollment {
+  /** `Group Enrollment ID`. */
+  enrollmentId: string;
+  /** On a roster, the NPI CMS prints when the enrollment lists the requested one as an additional NPI. */
+  listedUnderNpi?: string;
+  /** `Group Due Date` as `YYYY-MM-DD`, or `TBD`; omitted when blank. */
+  revalidationDue?: string;
+  /** `Group State Code`, when present. */
+  state?: string;
+}
+
 /** One Medicare group practice affiliation from CMS Revalidation Reassignment. */
-export interface GroupPractice {
+export interface GroupPractice extends GroupEnrollment {
+  /** The clinician's enrollments under this group enrollment; omitted when CMS lists no ID for them. */
+  individualEnrollments?: IndividualEnrollment[];
   /** Group legal business name (`Group Legal Business Name`). */
   name: string;
   /** Organization NPI from PPE `ENRLMT_ID` join; omitted when PPE lags or fails. */
   npi?: string;
   /** Per-enrollment reassignment/PA row count (`Group Reassignments and Physician Assistants`). */
   reassignments?: number;
-  /** Group state code (`Group State Code`), when present. */
-  state?: string;
 }
 
 /** One clinician affiliated with a group practice via CMS Revalidation Reassignment. */
 export interface GroupClinician {
+  /** The clinician's enrollments on this roster; omitted when CMS lists no ID for them. */
+  individualEnrollments?: IndividualEnrollment[];
   /** Assembled `"First Last"` name, falling back to `NPI <npi>` when both are blank. */
   name: string;
   /** 10-digit Individual NPI. */
   npi: string;
-  /** CMS free-text specialty (`Individual Specialty Description`), when present. */
+  /** CMS free-text specialty (`Individual Specialty Description`) of the first enrollment, when present. */
   specialty?: string;
-  /** CMS enrollment state (`Individual State Code`), when present. */
+  /** CMS enrollment state (`Individual State Code`) of the first enrollment, when present. */
   state?: string;
 }
 
@@ -262,28 +300,75 @@ export interface GroupBatchResult {
   ppeJoinFailed: boolean;
   /** True when the Reassignment data query failed or exhausted the remaining deadline (`groups` omitted). */
   reassignmentFailed: boolean;
+  /** Datasets whose rows are in this result without a release label. */
+  undatedDatasets: CmsDatasetKey[];
+}
+
+interface GroupRosterSource {
+  readonly cmsReleases: Pick<CmsReleases, 'enrollments' | 'reassignments'>;
+  /** Set when enrollments that list the NPI as an additional one could not be looked up. */
+  readonly companionUnread?: true;
 }
 
 /** Result of looking up an organization's clinician roster from CMS PPE + Reassignment. */
 export type GroupRosterResult =
-  | {
-      readonly cmsReleases: Pick<CmsReleases, 'enrollments' | 'reassignments'>;
-      readonly kind: 'not_found';
-    }
-  | {
-      readonly cmsReleases: Pick<CmsReleases, 'enrollments' | 'reassignments'>;
+  | (GroupRosterSource & { readonly kind: 'not_found' })
+  | (GroupRosterSource & {
+      /** Set when CMS prints none of those individual enrollments under the NPI itself. */
+      readonly additionalOnly?: true;
       readonly kind: 'individual_only';
+    })
+  | (GroupRosterSource & {
+      /**
+       * The organization enrollments, of `enrollmentCount`, that list the NPI as an additional one.
+       * PPE has no row for a few, which leaves the NPI printed there unknown.
+       */
+      readonly additionalEnrollments: readonly Pick<
+        GroupEnrollment,
+        'enrollmentId' | 'listedUnderNpi'
+      >[];
+      readonly clinicians: readonly GroupClinician[];
+      /** Organization enrollments of the NPI, with or without reassignment rows. */
+      readonly enrollmentCount: number;
+      /** Organization enrollments that have reassignment rows, by ID; empty when none does. */
+      readonly groupEnrollments: readonly GroupEnrollment[];
+      readonly kind: 'roster';
+      /** Set when the NPIs printed on `additionalEnrollments` could not be read. */
+      readonly printedNpisUnread?: true;
+      readonly rawRowCount: number;
+    });
+
+/** Rows of one dataset read for a batch, with the dataset's release label when CMS gave one. */
+export type DatasetReadResult<TRaw> = { ok: false } | { ok: true; release?: string; rows: TRaw[] };
+
+/**
+ * Rows of the enrollments that list a requested NPI as an additional one. `idsByNpi` holds what the
+ * companion file says, also when reading those enrollments failed.
+ */
+export type AdditionalReadResult<TRaw> =
+  | { idsByNpi: ReadonlyMap<string, string[]>; ok: true; rows: TRaw[] }
+  | { idsByNpi?: ReadonlyMap<string, string[]>; ok: false };
+
+/** Something about additional NPIs that a Medicare answer lacks. */
+export type AdditionalNpiGap =
+  | {
+      dataset: CompanionDatasetKey;
+      /** The companion file could not be read, so any requested NPI can have unlisted enrollments. */
+      reason: 'companion_unread';
     }
   | {
-      readonly clinicians: readonly GroupClinician[];
-      readonly cmsReleases: Pick<CmsReleases, 'enrollments' | 'reassignments'>;
-      readonly enrollmentCount: number;
-      readonly kind: 'roster';
-      readonly rawRowCount: number;
+      dataset: CompanionDatasetKey;
+      /** Enrollments the companion file lists `npi` on. */
+      enrollmentIds: string[];
+      npi: string;
+      /** Reading those enrollments failed, or the dataset has no row for them. */
+      reason: 'not_in_release' | 'rows_unread';
     };
 
 /** Batch result from fetching all four Medicare participation datasets for a set of NPIs. */
 export interface MedicareBatchResult {
+  /** Enrollments under another NPI that `byNpi` can't show. Only for datasets that were read. */
+  additionalNpiGaps: AdditionalNpiGap[];
   /** Per-NPI Medicare status containing only readable datasets (empty when all 4 failed). */
   byNpi: Map<string, MedicareStatus>;
   /** Release labels for datasets that were read and whose metadata resolved. */
@@ -292,4 +377,6 @@ export interface MedicareBatchResult {
   enrollmentNpiById?: ReadonlyMap<string, string>;
   /** Dataset keys whose data query failed or exhausted the remaining deadline. */
   failedDatasets: MedicareDatasetKey[];
+  /** Datasets that were read without a release label. */
+  undatedDatasets: MedicareDatasetKey[];
 }

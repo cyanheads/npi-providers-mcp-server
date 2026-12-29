@@ -21,7 +21,7 @@ const ServerConfigSchema = z.object({
     .min(1000)
     .max(120000)
     .default(15000)
-    .describe('Per-request HTTP timeout for NPPES calls, in milliseconds.'),
+    .describe('Per-request HTTP timeout for NPPES and CMS Data API calls, in milliseconds.'),
 });
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;

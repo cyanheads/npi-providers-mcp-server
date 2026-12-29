@@ -427,6 +427,36 @@ describe('taxonomy completeness and search pagination honesty', () => {
     );
   });
 
+  it('names one NUCC release on every tool and resource that shows bundled NUCC text (#82)', async () => {
+    // https://github.com/cyanheads/npi-providers-mcp-server/issues/82
+    const nuccRelease = { version: '26.1', published: '2026-07' };
+    stubNppes(() => [
+      { ...INDIVIDUAL_RESULT, taxonomies: [{ code: '2086S0129X', desc: null, primary: true }] },
+    ]);
+    const results = await Promise.all([
+      runToolContract(lookupTaxonomyTool, { mode: 'get', code: '2086S0129X' }),
+      runToolContract(searchProvidersTool, { last_name: 'Clinician' }),
+      runToolContract(getProviderTool, { npis: VALID_NPI }),
+    ]);
+    for (const result of results) {
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ nuccRelease });
+      expect(JSON.stringify(result.content)).toContain(
+        '**NUCC release:** 26.1 (published 2026-07)',
+      );
+    }
+    const provider = await providerResource.handler(
+      providerResource.params!.parse({ npi: VALID_NPI }),
+      createMockContext({ errors: providerResource.errors }),
+    );
+    const taxonomy = await taxonomyResource.handler(
+      taxonomyResource.params!.parse({ code: '2086S0129X' }),
+      createMockContext({ errors: taxonomyResource.errors }),
+    );
+    expect(provider).toMatchObject({ nuccRelease });
+    expect(taxonomy).toMatchObject({ nuccRelease });
+  });
+
   it('sends and discloses the terminal reachable search window without claiming a total', async () => {
     const terminalPage = Array.from({ length: 200 }, (_, index) => ({
       ...INDIVIDUAL_RESULT,

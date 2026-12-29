@@ -8,7 +8,7 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { z } from '@cyanheads/mcp-ts-core';
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, type McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,12 +16,14 @@ import {
   createGetProviderTool,
   getProviderTool,
 } from '@/mcp-server/tools/definitions/get-provider.tool.js';
-import { initCmsDataService } from '@/services/cms/cms-data-service.js';
+import { CmsDataService, initCmsDataService } from '@/services/cms/cms-data-service.js';
 import { CMS_DATASET_IDS } from '@/services/cms/types.js';
-import { deactivationReport } from '@/services/nppes/deactivation-report.js';
+import { DeactivationReport, deactivationReport } from '@/services/nppes/deactivation-report.js';
 import { initNppesService, NppesService } from '@/services/nppes/nppes-service.js';
 import type { ProviderRecord } from '@/services/nppes/types.js';
 import { initTaxonomyService } from '@/services/taxonomy/taxonomy-service.js';
+import { ADDITIONAL_NPI_ROWS, companionResponse } from '../../helpers/cms-additional-npis.js';
+import { monthlyArchive, nppesFixture, weeklyArchive } from '../../helpers/cms-files.js';
 import {
   blockTypes,
   expectReadsBack,
@@ -44,6 +46,7 @@ beforeEach(() => {
       asOf: '2026-12-14',
       dates: new Map([['1407028269', '2026-11-08']]),
     },
+    weeks: [],
   });
 });
 
@@ -632,6 +635,7 @@ describe('getProviderTool', () => {
           taxonomies: [{ code: '207R00000X', description: 'Internal Medicine', primary: true }],
           addresses: [{ purpose: 'LOCATION', city: 'Seattle', state: 'WA' }],
           practiceLocations: [],
+          practiceLocationsPage: { total: 0, skip: 0 },
           identifiers: [],
           otherNames: [
             { type: 'Former Name', firstName: 'KATHERINE', middleName: 'ANN', lastName: 'SMITH' },
@@ -660,6 +664,7 @@ describe('getProviderTool', () => {
           taxonomies: [],
           addresses: [],
           practiceLocations: [],
+          practiceLocationsPage: { total: 0, skip: 0 },
           identifiers: [],
           otherNames: [],
           endpoints: [],
@@ -745,6 +750,7 @@ describe('getProviderTool', () => {
               state: 'WA',
             },
           ],
+          practiceLocationsPage: { total: 1, skip: 0 },
           identifiers: [
             {
               code: '05',
@@ -800,6 +806,54 @@ describe('getProviderTool', () => {
     ]) {
       expect(text).toContain(expected);
     }
+  });
+
+  it('returns the reported parent on both surfaces, following its own field (#79)', async () => {
+    // Live basic fields (2026-12-28): the flag predicts the parent for neither of the last two.
+    const organizations = {
+      '1043229594': {
+        organization_name: 'BECKLEY TREATMENT CENTER, LLC',
+        organizational_subpart: 'YES',
+        parent_organization_legal_business_name: 'ACADIA HEALTHCARE COMPANY, INC.',
+      },
+      '1922504364': {
+        organization_name: "ST LUKE'S MEDICAL GROUP OF LOUISIANA, LLC",
+        organizational_subpart: 'NO',
+        parent_organization_legal_business_name: 'WOODLAKE MANAGEMENT, LLC',
+      },
+      '1093985699': { organization_name: 'OXYOASIS, LLC', organizational_subpart: 'YES' },
+    };
+    stubRaw({
+      ...Object.fromEntries(
+        Object.entries(organizations).map(([number, basic]) => [
+          number,
+          { number, enumeration_type: 'NPI-2', basic: { ...basic, status: 'A' } },
+        ]),
+      ),
+      '1720034424': recordFor('1720034424'),
+    });
+    const result = await runToolContract(getProviderTool, {
+      npis: [...Object.keys(organizations), '1720034424'],
+    });
+    const { found } = result.structuredContent as unknown as {
+      found: { npi: string; parentOrganizationLegalBusinessName?: string }[];
+    };
+    expect(
+      Object.fromEntries(found.map((r) => [r.npi, r.parentOrganizationLegalBusinessName])),
+    ).toEqual({
+      '1043229594': 'ACADIA HEALTHCARE COMPANY, INC.',
+      '1922504364': 'WOODLAKE MANAGEMENT, LLC',
+      '1093985699': undefined,
+      '1720034424': undefined,
+    });
+    const text = textOf(result.content);
+    expect(text).toContain(
+      '**Organizational subpart:** YES\n**Parent organization:** ACADIA HEALTHCARE COMPANY, INC.',
+    );
+    expect(text).toContain(
+      '**Organizational subpart:** NO\n**Parent organization:** WOODLAKE MANAGEMENT, LLC',
+    );
+    expect(text.match(/\*\*Parent organization:\*\*/g)).toHaveLength(2);
   });
 
   it('retains secondary locations without a purpose and organization mailing data', async () => {
@@ -1175,6 +1229,51 @@ describe('getProviderTool taxonomy descriptions the registry leaves blank (#43)'
   });
 });
 
+// ── #82: the bundled NUCC release ────────────────────────────────────────────
+// https://github.com/cyanheads/npi-providers-mcp-server/issues/82
+
+describe('getProviderTool NUCC release (#82)', () => {
+  const LINE = '**NUCC release:** 26.1 (published 2026-07)';
+  /** The registry serves no description for 2086S0129X, so its text comes from the bundled set. */
+  const VASCULAR = { code: '2086S0129X', desc: null, primary: false };
+  const SURGERY = { code: '208600000X', desc: 'Surgery', primary: true };
+  const UNKNOWN = { code: '207RX9999X', desc: null, primary: true };
+  const record = (npi: string, taxonomies: unknown[]) => ({ ...recordFor(npi), taxonomies });
+
+  it.each([
+    ['one of two records', { '1720034424': [SURGERY, VASCULAR], '1053388736': [SURGERY] }, true],
+    ['both records', { '1720034424': [VASCULAR], '1053388736': [SURGERY, VASCULAR] }, true],
+    ['no record', { '1720034424': [SURGERY], '1053388736': [] }, false],
+    ['no record, one code being unknown to NUCC', { '1720034424': [UNKNOWN] }, false],
+  ])(
+    'with NUCC text on %s, names the release at the root once or not at all',
+    async (_, byNpi, present) => {
+      stubRaw(
+        Object.fromEntries(Object.entries(byNpi).map(([npi, taxes]) => [npi, record(npi, taxes)])),
+      );
+      const result = await runToolContract(getProviderTool, { npis: Object.keys(byNpi) });
+      expect(result.isError).not.toBe(true);
+      const structured = result.structuredContent as { found: unknown[]; nuccRelease?: unknown };
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(structured.found).toHaveLength(Object.keys(byNpi).length);
+      expect(structured.nuccRelease).toEqual(
+        present ? { version: '26.1', published: '2026-07' } : undefined,
+      );
+      expect(JSON.stringify(structured).split('nuccRelease')).toHaveLength(present ? 2 : 1);
+      expect(text.split('\n').filter((line) => line === LINE)).toHaveLength(present ? 1 : 0);
+      expect(text.split('NUCC release')).toHaveLength(present ? 2 : 1);
+    },
+  );
+
+  it('a result with no found record names no release', async () => {
+    stubRaw({ '1407028269': null });
+    const result = await runToolContract(getProviderTool, { npis: '1407028269' });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({ found: [] });
+    expect(result.structuredContent).not.toHaveProperty('nuccRelease');
+  });
+});
+
 // ── #55: registry text in content[] reads back as CommonMark ─────────────────
 // https://github.com/cyanheads/npi-providers-mcp-server/issues/55
 
@@ -1314,6 +1413,416 @@ describe('getProviderTool content[] Markdown read-back (#55)', () => {
       expect(readLines(text, preset)).toContain(`⟨strong⟩1720034424⟨/strong⟩: ${message}`);
     }
     expectReadsBack(getProviderTool.output, result, renderGet);
+  });
+});
+
+// ── #81: weekly CMS files checked on top of the monthly deactivation report ──
+// https://github.com/cyanheads/npi-providers-mcp-server/issues/81
+
+describe('getProviderTool weekly deactivations (#81)', () => {
+  const FILES = 'https://download.cms.gov/nppes/';
+  const REPORT = 'NPPES_Deactivated_NPI_Report_121426_V2.zip';
+  const W51 = 'NPPES_Data_Dissemination_121426_122026_Weekly_V2.zip';
+  const W52 = 'NPPES_Data_Dissemination_122126_122726_Weekly_V2.zip';
+  const archives: Record<string, Buffer> = {
+    [REPORT]: monthlyArchive([
+      ['1407028269', '11/08/2026'],
+      ['1659123131', '12/14/2026'],
+      ['1285439166', '02/19/2025'],
+      ['1588497796', '08/28/2026'],
+    ]),
+    [W51]: weeklyArchive('20261214-20261220', nppesFixture('npidata_pfile_20261214-20261220.csv')),
+    [W52]: weeklyArchive('20261221-20261227', nppesFixture('npidata_pfile_20261221-20261227.csv')),
+  };
+
+  /**
+   * Serve the registry, where only `known` has a record, and the CMS files but `absent`, through a
+   * report cache of the test's own. Returns the CMS files requested, in order.
+   */
+  function serve({ absent = [], known = [] }: { absent?: string[]; known?: string[] } = {}) {
+    const report = new DeactivationReport();
+    vi.mocked(deactivationReport.read).mockImplementation((...args) => report.read(...args));
+    const requested: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (!url.startsWith(FILES)) {
+          const npi = new URL(url).searchParams.get('number') ?? '';
+          const results = known.includes(npi) ? [recordFor(npi)] : [];
+          return Response.json({ result_count: results.length, results });
+        }
+        const name = url.slice(FILES.length);
+        requested.push(name);
+        if (name === 'NPI_Files.html') return new Response(nppesFixture('NPI_Files.html.txt'));
+        const body = absent.includes(name) ? undefined : archives[name];
+        return body ? new Response(new Uint8Array(body)) : new Response(null, { status: 404 });
+      }),
+    );
+    return requested;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: new Date('2026-12-28T12:00:00Z'), toFake: ['Date'] });
+  });
+
+  it('dates NPIs deactivated since the monthly report, on both surfaces', async () => {
+    serve();
+    const result = await runToolContract(getProviderTool, { npis: ['1821795782', '1982834875'] });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toEqual({
+      found: [],
+      notFound: ['1821795782', '1982834875'].map((npi) => ({
+        npi,
+        reason: 'deactivated',
+        deactivatedOn: '2026-12-21',
+        deactivationSource: 'weekly',
+      })),
+      deactivationReportDate: '2026-12-14',
+      weeklyUpdatesThrough: '2026-12-27',
+      errored: [],
+      invalid: [],
+      totalCount: 0,
+      notice:
+        '2 of 2 NPI(s) returned no record. Status is unknown for registry misses without a reported deactivation date. Found 0.',
+    });
+    const lines = readLines(textOf(result.content));
+    expect(lines).toContain(
+      'CMS deactivation report as of 2026-12-14, weekly files applied through 2026-12-27',
+    );
+    for (const npi of ['1821795782', '1982834875'])
+      expect(lines).toContain(
+        `⟨strong⟩${npi}⟨/strong⟩: deactivated on 2026-12-21 (weekly CMS file)`,
+      );
+  });
+
+  it('lets the latest file decide each miss, and a live record decide a hit', async () => {
+    serve({ known: ['1427985977'] });
+    const result = await runToolContract(getProviderTool, {
+      npis: ['1285439166', '1659123131', '1790852820', '1588497796', '1407028269', '1427985977'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      found: [{ npi: '1427985977', status: 'active' }],
+      notFound: [
+        { npi: '1285439166', deactivatedOn: '2026-12-15', deactivationSource: 'weekly' },
+        { npi: '1659123131', deactivatedOn: '2026-12-14', deactivationSource: 'monthly' },
+        { npi: '1790852820', deactivatedOn: '2026-12-23', deactivationSource: 'weekly' },
+        { npi: '1588497796', reason: 'No record in the NPPES registry for this NPI.' },
+        { npi: '1407028269', deactivatedOn: '2026-11-08', deactivationSource: 'monthly' },
+      ],
+    });
+    const text = textOf(result.content);
+    expect(text).toContain('**1659123131**: deactivated on 2026-12-14 (monthly CMS report)');
+    // 1285439166's superseded monthly date, and the date a later active row cleared.
+    expect(JSON.stringify(result)).not.toMatch(/2025-02-19|2026-08-28/);
+  });
+
+  it('leaves a miss unknown when a later file shows it active', async () => {
+    serve();
+    const result = await runToolContract(getProviderTool, { npis: ['1588497796', '1427985977'] });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'none_found',
+          deactivationReportDate: '2026-12-14',
+          weeklyUpdatesThrough: '2026-12-27',
+          notFound: [
+            { npi: '1588497796', reason: 'No record in the NPPES registry for this NPI.' },
+            { npi: '1427985977', reason: 'No record in the NPPES registry for this NPI.' },
+          ],
+        },
+      },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/deactivatedOn|deactivationSource|2026-08-28/);
+    expect(textOf(result.content)).toContain('weekly files applied through 2026-12-27');
+  });
+
+  it('keeps the registry error and carries the weekly evidence with it', async () => {
+    serve();
+    vi.spyOn(NppesService.prototype, 'getByNumber').mockImplementation(async (npi) => {
+      if (npi === '1821795782') return null;
+      throw serviceUnavailable('Registry unavailable', { reason: 'upstream_probe' });
+    });
+    const result = await runToolContract(getProviderTool, { npis: ['1821795782', '1720034424'] });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message:
+          'Registry unavailable CMS deactivation report as of 2026-12-14, weekly files applied through 2026-12-27. 1821795782: deactivated on 2026-12-21 (weekly CMS file). Status is unknown for registry misses without a reported deactivation date.',
+        data: {
+          reason: 'upstream_probe',
+          weeklyUpdatesThrough: '2026-12-27',
+          notFound: [
+            { npi: '1821795782', deactivatedOn: '2026-12-21', deactivationSource: 'weekly' },
+          ],
+        },
+      },
+    });
+    expect(textOf(result.content)).toContain('1821795782: deactivated on 2026-12-21 (weekly CMS');
+  });
+
+  it('names a week it could not read beside other guidance, then asks only for that week', async () => {
+    const requested = serve({ absent: [W51] });
+    const npis = ['1285439166', '1821795782', '1720034425'];
+    const partial = await runToolContract(getProviderTool, { npis });
+    const notice =
+      '1 of 3 NPI(s) failed the NPI check digit — not valid NPIs (usually a typo) and not looked up. 2 of 3 NPI(s) returned no record. Status is unknown for registry misses without a reported deactivation date. No weekly CMS file was applied for these dates: 2026-12-14 to 2026-12-20 (could not be downloaded). Deactivations and reactivations from those dates are missing here. Retry the call to request the failed files again. The deactivation reported for 1285439166 comes from a file older than the missing dates, so it could since have been reversed or given a newer date. Found 0.';
+    expect(partial.structuredContent).toMatchObject({
+      notFound: [
+        { npi: '1285439166', deactivatedOn: '2025-02-19', deactivationSource: 'monthly' },
+        { npi: '1821795782', deactivatedOn: '2026-12-21', deactivationSource: 'weekly' },
+      ],
+      weeklyUpdatesThrough: '2026-12-27',
+      notice,
+    });
+    expect(textOf(partial.content)).toContain(notice);
+    expect(requested).toEqual(['NPI_Files.html', REPORT, W51, W52]);
+
+    requested.length = 0;
+    await runToolContract(getProviderTool, { npis });
+    expect(requested).toEqual([W51]);
+  });
+
+  it('carries the missing week on none_found', async () => {
+    serve({ absent: [W51, W52] });
+    const result = await runToolContract(getProviderTool, { npis: '1821795782' });
+    const gaps =
+      'No weekly CMS file was applied for these dates: 2026-12-14 to 2026-12-20 (could not be downloaded), 2026-12-21 to 2026-12-27 (could not be downloaded).';
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining(gaps),
+        data: { reason: 'none_found', notice: expect.stringContaining(gaps) },
+      },
+    });
+    expect(textOf(result.content)).toContain(gaps);
+    expect(JSON.stringify(result)).not.toContain('weeklyUpdatesThrough');
+  });
+
+  it('requests no CMS file without a registry miss', async () => {
+    const requested = serve({ known: ['1821795782'] });
+    const result = await runToolContract(getProviderTool, { npis: ['1821795782', '1720034425'] });
+    expect(result.structuredContent).toMatchObject({ found: [{ npi: '1821795782' }] });
+    expect(JSON.stringify(result)).not.toMatch(/deactivationReportDate|weeklyUpdatesThrough/);
+    expect(requested).toEqual([]);
+  });
+});
+
+// ── #78: practiceLocations paged per record ──────────────────────────────────
+// https://github.com/cyanheads/npi-providers-mcp-server/issues/78
+
+describe('getProviderTool practice location pages (#78)', () => {
+  const LONG = '1265929723';
+  const SHORT = '1234567893';
+  /** `count` practices whose every tenth row repeats the one before it, as the registry's do. */
+  const practices = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      address_purpose: 'LOCATION',
+      address_1: `${i % 10 === 9 ? i : i + 1} CLINIC WAY`,
+    }));
+  const organization = (npi: string, count: number) => ({
+    number: npi,
+    enumeration_type: 'NPI-2',
+    basic: { organization_name: `CLINIC ${npi}`, status: 'A' },
+    addresses: [
+      { ...MAILING, address_1: 'PO BOX 100' },
+      { ...LOCATION, address_1: '1 PRIMARY PLAZA' },
+    ],
+    practiceLocations: practices(count),
+  });
+
+  type Args = Partial<z.input<typeof getProviderTool.input>>;
+  type Surface = GetOutput & { totalCount: number; notice?: string };
+  async function page(args: Args, tool = getProviderTool) {
+    const result = await runToolContract(tool, { npis: LONG, ...args });
+    expect(result.isError).not.toBe(true);
+    return { ...(result.structuredContent as Surface), text: textOf(result.content) };
+  }
+  const rowsIn = (text: string) => readLines(text).filter((line) => line.includes('CLINIC WAY'));
+
+  it('returns the first 20 rows with the total and the next call', async () => {
+    stubRaw({ [LONG]: organization(LONG, 187) });
+    const { found, text, totalCount } = await page({});
+    expect(found[0]?.practiceLocations).toHaveLength(20);
+    expect(found[0]?.practiceLocations[0]).toEqual({ purpose: 'LOCATION', line1: '1 CLINIC WAY' });
+    expect(found[0]?.practiceLocations[19]).toMatchObject({ line1: '19 CLINIC WAY' });
+    expect(found[0]?.practiceLocationsPage).toEqual({ total: 187, skip: 0, nextSkip: 20 });
+    expect(found[0]?.addresses).toHaveLength(2);
+    expect(totalCount).toBe(1);
+    const lines = readLines(text);
+    expect(lines).toContain('⟨strong⟩Practice locations (1–20 of 187):⟨/strong⟩');
+    expect(rowsIn(text)).toHaveLength(20);
+    expect(lines).toContain(
+      `Next: npi_get_provider with npis "${LONG}", practice_location_skip 20, practice_location_limit 20`,
+    );
+  });
+
+  it.each([
+    [187, 10, 7],
+    [40, 2, 20],
+    [41, 3, 1],
+    [20, 1, 20],
+  ])('pages %i rows back to the full list, repeats included', async (count, pages, last) => {
+    const raw = organization(LONG, count);
+    stubRaw({ [LONG]: raw });
+    const collected: unknown[] = [];
+    const rendered: string[] = [];
+    let skip: number | undefined = 0;
+    let calls = 0;
+    let size = 0;
+    while (skip !== undefined) {
+      const { found, text } = await page({ practice_location_skip: skip });
+      const [record] = found;
+      calls++;
+      size = record?.practiceLocations.length ?? 0;
+      collected.push(...(record?.practiceLocations ?? []));
+      rendered.push(...rowsIn(text));
+      expect(text.includes('Next: ')).toBe(record?.practiceLocationsPage.nextSkip !== undefined);
+      skip = record?.practiceLocationsPage.nextSkip;
+    }
+    expect({ calls, last: size }).toEqual({ calls: pages, last });
+    const expected = raw.practiceLocations.map(({ address_1 }) => address_1);
+    expect(collected).toEqual(expected.map((line1) => ({ purpose: 'LOCATION', line1 })));
+    expect(rendered).toEqual(expected.map((line1) => `LOCATION: ${line1}`));
+  });
+
+  it.each([true, false])('returns a whole list for a limit past it (clamp %s)', async (clamp) => {
+    stubRaw({ [LONG]: organization(LONG, 187) });
+    const tool = createGetProviderTool(clamp);
+    const context = createMockContext({ errors: tool.errors });
+    const notice = vi.spyOn(context.log, 'notice');
+    const input = tool.input.parse({ npis: LONG, practice_location_limit: 400 });
+    const { found } = await tool.handler(input, context);
+    expect(found[0]?.practiceLocations).toHaveLength(187);
+    expect(found[0]?.practiceLocationsPage).toEqual({ total: 187, skip: 0 });
+    expect(notice).not.toHaveBeenCalled();
+  });
+
+  it('pages each record of a batch on its own and continues only its own NPI', async () => {
+    stubRaw({
+      [LONG]: organization(LONG, 187),
+      [SHORT]: organization(SHORT, 5),
+      '1720034424': organization('1720034424', 60),
+      '1407028269': null,
+    });
+    const { found, notFound, text } = await page({
+      npis: [LONG, SHORT, '1720034424', '1407028269'],
+      practice_location_skip: 20,
+    });
+    expect(found.map((r) => r.practiceLocationsPage)).toEqual([
+      { total: 187, skip: 20, nextSkip: 40 },
+      { total: 5, skip: 20 },
+      { total: 60, skip: 20, nextSkip: 40 },
+    ]);
+    expect(found.map((r) => r.practiceLocations.length)).toEqual([20, 0, 20]);
+    expect(found[0]?.practiceLocations[0]).toMatchObject({ line1: '21 CLINIC WAY' });
+    expect(notFound).toHaveLength(1);
+    const lines = readLines(text);
+    expect(lines).toContain('⟨strong⟩Practice locations (21–40 of 187, skip 20):⟨/strong⟩');
+    expect(lines).toContain('⟨strong⟩Practice locations:⟨/strong⟩ none at skip 20 (5 total)');
+    expect(text).not.toContain('None listed');
+    const sections = text.split('\n## ');
+    for (const npi of [LONG, '1720034424']) {
+      const own = sections.find((section) => section.includes(`**NPI:** ${npi}`)) ?? '';
+      expect(own.match(/Next: .*/g)).toEqual([
+        `Next: npi_get_provider with npis "${npi}", practice_location_skip 40, practice_location_limit 20`,
+      ]);
+    }
+    expect(text.match(/Next: /g)).toHaveLength(2);
+  });
+
+  it('counts no row it withholds for an individual', async () => {
+    stubRaw({
+      '1720034424': {
+        ...recordFor('1720034424'),
+        practiceLocations: [MAILING, ...practices(2), { ...MAILING, address_purpose: ' mailing ' }],
+      },
+      '1720034416': { ...recordFor('1720034416'), practiceLocations: [MAILING] },
+    });
+    const first = await page({ npis: ['1720034424', '1720034416'], practice_location_limit: 1 });
+    expect(first.found.map((r) => r.practiceLocationsPage)).toEqual([
+      { total: 2, skip: 0, nextSkip: 1 },
+      { total: 0, skip: 0 },
+    ]);
+    expect(first.found[0]?.practiceLocations).toEqual([
+      { purpose: 'LOCATION', line1: '1 CLINIC WAY' },
+    ]);
+    expect(JSON.stringify(first)).not.toContain('PRIVATE HOME LANE');
+    const second = await page({
+      npis: '1720034424',
+      practice_location_limit: 1,
+      practice_location_skip: 1,
+    });
+    expect(second.found[0]?.practiceLocationsPage).toEqual({ total: 2, skip: 1 });
+    expect(second.found[0]?.practiceLocations).toEqual([
+      { purpose: 'LOCATION', line1: '2 CLINIC WAY' },
+    ]);
+  });
+
+  it('says a record lists no further practices without hiding the one it has', async () => {
+    const bare = { ...organization(SHORT, 0), addresses: [] };
+    stubRaw({ [LONG]: organization(LONG, 0), [SHORT]: bare });
+    const { text } = await page({ npis: [LONG, SHORT], practice_location_skip: 20 });
+    const lines = readLines(text).filter((line) => line.includes('Practice locations'));
+    expect(lines).toEqual([
+      '⟨strong⟩Practice locations:⟨/strong⟩ None listed beyond the addresses above',
+      '⟨strong⟩Practice locations:⟨/strong⟩ None listed',
+    ]);
+  });
+
+  it('ends the list before the next call, so it reads as no row’s text', async () => {
+    stubRaw({ [LONG]: organization(LONG, 3) });
+    const { found, text } = await page({ practice_location_limit: 2 });
+    for (const preset of PRESETS) {
+      const blocks = blockTypes(text, preset);
+      expect(blocks.lastIndexOf('paragraph_open')).toBeGreaterThan(
+        blocks.lastIndexOf('bullet_list_close'),
+      );
+    }
+    const output = { found, notFound: [], errored: [], invalid: [] };
+    expectReadsBack(getProviderTool.output, output, renderGet);
+  });
+
+  it('leaves include results as they are on any page', async () => {
+    stubRaw({ [LONG]: organization(LONG, 30) });
+    initCmsDataService();
+    const medicare = { enrollments: [], optOuts: [], orderRefer: null, revocations: [] };
+    const batch = vi.spyOn(CmsDataService.prototype, 'fetchMedicareBatch').mockResolvedValue({
+      additionalNpiGaps: [],
+      byNpi: new Map([[LONG, medicare]]),
+      cmsReleases: {},
+      failedDatasets: [],
+      undatedDatasets: [],
+    });
+    for (const practice_location_skip of [0, 20, 40]) {
+      const { found } = await page({ include: ['medicare'], practice_location_skip });
+      expect(found[0]?.medicare).toEqual(medicare);
+      expect(found[0]?.practiceLocationsPage.total).toBe(30);
+    }
+    expect(batch.mock.calls.map(([npis]) => npis)).toEqual([[LONG], [LONG], [LONG]]);
+  });
+
+  it.each([
+    { practice_location_limit: 0 },
+    { practice_location_limit: 1.5 },
+    { practice_location_skip: -1 },
+    { practice_location_skip: 0.5 },
+  ])('rejects %o before any lookup', async (args) => {
+    const fetchSpy = stubRaw({});
+    const result = await runToolContract(getProviderTool, { npis: LONG, ...args });
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { practiceLocationLimit: 2, practiceLocationSkip: 2 },
+    { practiceLocationLimit: '2', practiceLocationOffset: '2' },
+    { practice_location_limit: 2, practice_location_offset: 2 },
+  ])('reads the paging arguments as %o', async (args) => {
+    stubRaw({ [LONG]: organization(LONG, 5) });
+    const { found } = await page(args as Args);
+    expect(found[0]?.practiceLocationsPage).toEqual({ total: 5, skip: 2, nextSkip: 4 });
   });
 });
 
@@ -1474,6 +1983,8 @@ describe('getProviderTool Medicare enrichment (#67)', () => {
     const fetchSpy = vi.fn(async (input: string | URL) => {
       const url = new URL(String(input));
       if (url.hostname === 'data.cms.gov') {
+        const companion = companionResponse(url);
+        if (companion) return companion;
         const resMatch = /\/dataset-resources\/([^/]+)$/.exec(url.pathname);
         if (resMatch?.[1]) {
           cmsMetaCalls++;
@@ -1892,6 +2403,16 @@ describe('getProviderTool group practice enrichment (#68)', () => {
     ...loadCms<Record<string, string>[]>('reassign-recent-unjoined.json'),
   ];
 
+  /** NPI 1912261025's one group affiliation, without the organization NPI the PPE join adds. */
+  const SCRIPPS_AFFILIATION = {
+    enrollmentId: 'O20031124000822',
+    name: 'Scripps Health',
+    state: 'CA',
+    reassignments: 1826,
+    revalidationDue: 'TBD',
+    individualEnrollments: [{ enrollmentId: 'I20240506003582', revalidationDue: 'TBD' }],
+  };
+
   function orgRecordFor(npi: string, orgName: string) {
     return {
       number: Number(npi),
@@ -1905,6 +2426,8 @@ describe('getProviderTool group practice enrichment (#68)', () => {
   interface StubGroupsOptions {
     cmsData?: Partial<Record<string, Record<string, unknown>[] | (() => Response)>>;
     cmsMeta?: Partial<Record<string, unknown | (() => Response)>>;
+    /** Answers both companion files in place of the recorded ones. */
+    companion?: () => Response;
     nppesByNpi?: Record<string, unknown>;
   }
 
@@ -1925,12 +2448,18 @@ describe('getProviderTool group practice enrichment (#68)', () => {
     };
 
     let nppesCalls = 0;
+    let companionCalls = 0;
     const cmsDataCalls: string[] = [];
     const cmsMetaCalls: string[] = [];
 
     const fetchSpy = vi.fn(async (input: string | URL) => {
       const url = new URL(String(input));
       if (url.hostname === 'data.cms.gov') {
+        const companion = companionResponse(url);
+        if (companion) {
+          companionCalls++;
+          return options.companion?.() ?? companion;
+        }
         const resMatch = /\/dataset-resources\/([^/]+)$/.exec(url.pathname);
         if (resMatch?.[1]) {
           const id = decodeURIComponent(resMatch[1]);
@@ -1975,6 +2504,7 @@ describe('getProviderTool group practice enrichment (#68)', () => {
         nppesCalls,
         cmsDataCalls: cmsDataCalls.length,
         cmsMetaCalls: cmsMetaCalls.length,
+        companionCalls,
         cmsDataIds: cmsDataCalls,
         cmsMetaIds: cmsMetaCalls,
       }),
@@ -1994,9 +2524,7 @@ describe('getProviderTool group practice enrichment (#68)', () => {
       cmsReleases?: Record<string, string>;
       found: Array<{ npi: string; groups?: unknown[] }>;
     };
-    expect(structured.found[0]?.groups).toEqual([
-      { npi: '1275899072', name: 'Scripps Health', state: 'CA', reassignments: 1826 },
-    ]);
+    expect(structured.found[0]?.groups).toEqual([{ npi: '1275899072', ...SCRIPPS_AFFILIATION }]);
     expect(structured.cmsReleases).toEqual({
       enrollments: 'Medicare FFS Public Provider Enrollment Q4 2026',
       reassignments: 'Revalidation Clinic Group Practice Reassignment Dec 2026',
@@ -2052,9 +2580,7 @@ describe('getProviderTool group practice enrichment (#68)', () => {
       found: Array<{ npi: string; type: string; groups?: unknown[] }>;
       notice?: string;
     };
-    expect(structured.found[0]?.groups).toEqual([
-      { npi: '1275899072', name: 'Scripps Health', state: 'CA', reassignments: 1826 },
-    ]);
+    expect(structured.found[0]?.groups).toEqual([{ npi: '1275899072', ...SCRIPPS_AFFILIATION }]);
     expect(structured.found[1]).not.toHaveProperty('groups');
     expect(structured.notice).toMatch(/group_npi/i);
     expect(spy.counts().cmsDataCalls).toBe(2);
@@ -2103,7 +2629,7 @@ describe('getProviderTool group practice enrichment (#68)', () => {
     };
     expect(mixedStructured.found[0]?.medicare).toBeDefined();
     expect(mixedStructured.found[0]?.groups).toEqual([
-      { npi: '1275899072', name: 'Scripps Health', state: 'CA', reassignments: 1826 },
+      { npi: '1275899072', ...SCRIPPS_AFFILIATION },
     ]);
     expect(mixedStructured.found[1]?.medicare).toBeDefined();
     expect(mixedStructured.found[1]).not.toHaveProperty('groups');
@@ -2136,18 +2662,41 @@ describe('getProviderTool group practice enrichment (#68)', () => {
     const structured = result.structuredContent as {
       found: Array<{ npi: string; groups?: Array<Record<string, unknown>> }>;
     };
-    // 1588058879 had 2 Individual Enrollment IDs under O20200824003406 -> 1 entry
+    // 1588058879 had 2 Individual Enrollment IDs under O20200824003406 -> 1 entry listing both
     expect(structured.found[0]?.groups).toEqual([
       {
         npi: '1194099390',
+        enrollmentId: 'O20200824003406',
         name: 'Providence Health & Services Washington',
         state: 'GA',
         reassignments: 2,
+        revalidationDue: '2026-02-28',
+        individualEnrollments: [
+          {
+            enrollmentId: 'I20260303003644',
+            revalidationDue: 'TBD',
+            state: 'GA',
+            specialty: 'Internal Medicine',
+          },
+          {
+            enrollmentId: 'I20200603000768',
+            revalidationDue: 'TBD',
+            state: 'GA',
+            specialty: 'Infectious Disease',
+          },
+        ],
       },
     ]);
     // 1689019911 has Oct-2026 O20261001000035 absent from Q4 PPE -> npi omitted, group kept
     expect(structured.found[1]?.groups).toEqual([
-      { name: 'Companian Care Medical Group Pa', state: 'FL', reassignments: 1 },
+      {
+        enrollmentId: 'O20261001000035',
+        name: 'Companian Care Medical Group Pa',
+        state: 'FL',
+        reassignments: 1,
+        revalidationDue: 'TBD',
+        individualEnrollments: [{ enrollmentId: 'I20260326000594', revalidationDue: 'TBD' }],
+      },
     ]);
     expect(structured.found[1]?.groups?.[0]).not.toHaveProperty('npi');
     expect(textOf(result.content)).toContain(
@@ -2191,9 +2740,7 @@ describe('getProviderTool group practice enrichment (#68)', () => {
       notice?: string;
     };
     expect(ppeStructured.errored).toEqual([]);
-    expect(ppeStructured.found[0]?.groups).toEqual([
-      { name: 'Scripps Health', state: 'CA', reassignments: 1826 },
-    ]);
+    expect(ppeStructured.found[0]?.groups).toEqual([SCRIPPS_AFFILIATION]);
     expect(ppeStructured.found[0]?.groups?.[0]).not.toHaveProperty('npi');
     expect(ppeStructured.notice).toMatch(/Public Provider Enrollment|group NPIs/i);
   });
@@ -2242,6 +2789,7 @@ describe('getProviderTool group practice enrichment (#68)', () => {
     vi.spyOn(deactivationReport, 'read').mockResolvedValue({
       status: 'ok',
       snapshot: { asOf: '2026-12-14', dates: new Map() },
+      weeks: [],
     });
     initCmsDataService();
     const controller = new AbortController();
@@ -2298,5 +2846,438 @@ describe('getProviderTool group practice enrichment (#68)', () => {
     expectReadsBack(getProviderTool.output, output as z.infer<typeof getProviderTool.output>, (v) =>
       textOf(getProviderTool.format!(v)),
     );
+  });
+
+  interface MedicareOutput {
+    cmsReleases?: Record<string, string>;
+    found: Array<{
+      medicare?: { enrollments?: unknown[]; revocations?: unknown[] };
+      npi: string;
+    }>;
+    notice?: string;
+  }
+
+  async function medicareOf(npis: string[], include: ('groups' | 'medicare')[] = ['medicare']) {
+    const result = await runToolContract(getProviderTool, { npis, include });
+    expect(result.isError).not.toBe(true);
+    return {
+      structured: result.structuredContent as unknown as MedicareOutput,
+      text: textOf(result.content),
+    };
+  }
+
+  describe('additional NPIs (#71)', () => {
+    const listed = {
+      [CMS_DATASET_IDS.enrollments]: [...cmsPpe, ...ADDITIONAL_NPI_ROWS.enrollments],
+      [CMS_DATASET_IDS.revocations]: [...cmsRevoked, ...ADDITIONAL_NPI_ROWS.revocations],
+    };
+    const OAKTREE = {
+      state: 'SC',
+      type: 'PART B SUPPLIER - CLINIC/GROUP PRACTICE',
+      reason: '424.535(A)(3) Felonies',
+      effectiveDate: '2021-12-07',
+      barEndDate: '2031-12-08',
+    };
+    const UNREAD =
+      'CMS prints one NPI per enrollment and lists any others in a companion file, which could not be read for: Public Provider Enrollment (enrollments), Revoked Providers (revocations). Enrollments that list a requested NPI as an additional one may be missing from these results, so an empty result does not rule one out; retry the call.';
+
+    const LISTED_UNDER =
+      "Enrollments and revocations with listedUnderNpi are printed under that NPI, which can belong to a different organization or person; look it up with npi_get_provider before treating them as the requested provider's own.";
+
+    it('gives a revocation to the NPI it is printed under and the one it lists, on both surfaces', async () => {
+      stubGroups({ cmsData: listed });
+      const { structured, text } = await medicareOf(['1154308617', '1548247018']);
+      expect(structured.found.map((r) => r.medicare?.revocations)).toEqual([
+        [OAKTREE],
+        [{ ...OAKTREE, listedUnderNpi: '1154308617' }],
+      ]);
+      expect(structured.found.map((r) => r.medicare?.enrollments)).toEqual([[], []]);
+      expect(structured.notice).toBe(`${LISTED_UNDER} Found 2.`);
+      expect((await medicareOf(['1154308617'])).structured).not.toHaveProperty('notice');
+      const line =
+        '- SC — PART B SUPPLIER - CLINIC/GROUP PRACTICE — reason: 424.535(A)(3) Felonies — effective 2021-12-07 — bar ends 2031-12-08';
+      expect(text.split('\n').filter((l) => l.startsWith('- SC'))).toEqual([
+        line,
+        `${line} — listed under NPI 1154308617`,
+      ]);
+    });
+
+    it('shows the enrollment of another person that lists the NPI, on both surfaces', async () => {
+      stubGroups({ cmsData: listed });
+      const { structured, text } = await medicareOf(['1922062512']);
+      expect(structured.found[0]?.medicare?.enrollments).toEqual([
+        {
+          state: 'LA',
+          type: 'PRACTITIONER - CARDIOVASCULAR DISEASE (CARDIOLOGY)',
+          canBill: true,
+          listedUnderNpi: '1093779522',
+        },
+      ]);
+      expect(text).toContain(
+        '- LA — PRACTITIONER - CARDIOVASCULAR DISEASE (CARDIOLOGY) — can bill: yes — listed under NPI 1093779522',
+      );
+      expect(structured.notice).toBe(`${LISTED_UNDER} Found 1.`);
+      expect(text).toContain(`> ${LISTED_UNDER} Found 1.`);
+    });
+
+    it('names both datasets whose companion file is unread, without calling either unreadable', async () => {
+      stubGroups({ cmsData: listed, companion: () => new Response('gone', { status: 404 }) });
+      const { structured, text } = await medicareOf(['1548247018']);
+      expect(structured.found[0]?.medicare).toMatchObject({ enrollments: [], revocations: [] });
+      expect(structured.notice).toBe(`${UNREAD} Found 1.`);
+      expect(text).toContain(`> ${UNREAD} Found 1.`);
+      expect(Object.keys(structured.cmsReleases ?? {})).toHaveLength(4);
+    });
+
+    it('names the enrollment whose details are missing, and why', async () => {
+      const spy = stubGroups({ cmsData: listed });
+      const missing = await medicareOf(['1225763881']);
+      expect(missing.structured.found[0]?.medicare?.enrollments).toEqual([]);
+      expect(missing.structured.notice).toBe(
+        'CMS lists NPI 1225763881 as an additional NPI on enrollment(s) O20040720000122, but Public Provider Enrollment (enrollments) has no matching row, so the details are unknown. Found 1.',
+      );
+      expect(missing.text).toContain('on enrollment(s) O20040720000122, but Public Provider');
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) =>
+          String(input).includes('ENRLMT_ID')
+            ? new Response('bad', { status: 400 })
+            : spy.fetchSpy(input),
+        ),
+      );
+      const unread = await medicareOf(['1548247018', '1114453883']);
+      expect(unread.structured.notice).toBe(
+        'CMS lists NPI 1114453883 as an additional NPI on enrollment(s) O20031104000408, O20181001002845, O20181105001369 in Public Provider Enrollment (enrollments), but the details could not be read; retry the call. CMS lists NPI 1548247018 as an additional NPI on enrollment(s) O20031103000265 in Revoked Providers (revocations), but the details could not be read; retry the call. Found 2.',
+      );
+    });
+
+    it('gives only the existing notice when the dataset itself is unread', async () => {
+      stubGroups({
+        cmsData: {
+          ...listed,
+          [CMS_DATASET_IDS.revocations]: () => new Response('', { status: 400 }),
+        },
+      });
+      const { structured } = await medicareOf(['1548247018']);
+      expect(structured.found[0]?.medicare).not.toHaveProperty('revocations');
+      expect(structured.notice).toBe(
+        'CMS Medicare data could not be read for: Revoked Providers (revocations). Omitted field(s) indicate unavailable data rather than absence; retry the call. Found 1.',
+      );
+    });
+
+    it('downloads each companion file once for include: ["medicare"], and none otherwise', async () => {
+      const spy = stubGroups({ cmsData: listed });
+      await runToolContract(getProviderTool, { npis: '1912261025' });
+      await runToolContract(getProviderTool, { npis: '1912261025', include: [] });
+      await medicareOf(['1912261025'], ['groups']);
+      expect(spy.counts().companionCalls).toBe(0);
+      await medicareOf(['1912261025']);
+      await medicareOf(['1912261025'], ['medicare', 'groups']);
+      expect(spy.counts().companionCalls).toBe(2);
+    });
+
+    it('says a group can have other NPIs, where it gives the one CMS prints', () => {
+      const described = (path: string) =>
+        path
+          .split('.')
+          .reduce<{ [key: string]: unknown }>(
+            (node, key) => node[key] as { [key: string]: unknown },
+            z.toJSONSchema(getProviderTool.output) as { [key: string]: unknown },
+          ).description;
+      const record = 'properties.found.items.properties';
+      const npi = described(`${record}.groups.items.properties.npi`);
+      expect(npi).toContain('a different NPI does not rule this group out');
+      expect(npi).toContain('group_npi checks one');
+      expect(described('properties.cmsReleases')).toContain('named in the notice');
+      for (const field of ['enrollments', 'revocations']) {
+        const path = `${record}.medicare.properties.${field}`;
+        expect(described(path)).toContain('unless the notice names this NPI');
+        expect(described(`${path}.items.properties.listedUnderNpi`)).toContain(
+          'can belong to a different organization or person',
+        );
+      }
+    });
+  });
+
+  describe('undated datasets (#76)', () => {
+    const NAMES = {
+      enrollments: 'Public Provider Enrollment (enrollments)',
+      orderRefer: 'Order and Referring (orderRefer)',
+      optOuts: 'Opt Out Affidavits (optOuts)',
+      revocations: 'Revoked Providers (revocations)',
+      reassignments: 'Revalidation Reassignment (reassignments)',
+    };
+    type Key = keyof typeof NAMES;
+    const undated = (...keys: Key[]) =>
+      `CMS returned no release label for: ${keys.map((key) => NAMES[key]).join(', ')}. The results were read, but their release date is unknown; retry the call to get it.`;
+    /** Every reply without its label, each companion file still listed. */
+    const unlabeled = Object.fromEntries(
+      (Object.keys(NAMES) as Key[]).map((key) => {
+        const { data } = cmsResources[key] as { data: unknown[] };
+        return [CMS_DATASET_IDS[key], { data: [{}, ...data.slice(1)] }];
+      }),
+    );
+    const unread = () => new Response('bad', { status: 400 });
+
+    it.each<
+      [string, ('groups' | 'medicare')[], string, Partial<Record<Key, () => Response>>, string]
+    >([
+      [
+        'medicare',
+        ['medicare'],
+        '1912261025',
+        {},
+        undated('enrollments', 'orderRefer', 'optOuts', 'revocations'),
+      ],
+      ['groups', ['groups'], '1912261025', {}, undated('enrollments', 'reassignments')],
+      ['groups without affiliations', ['groups'], '1497711311', {}, undated('reassignments')],
+      [
+        'groups whose PPE join failed',
+        ['groups'],
+        '1912261025',
+        { enrollments: unread },
+        `CMS Public Provider Enrollment could not be read to resolve group NPIs; groups are returned without organization NPIs. Retry the call to resolve them. ${undated('reassignments')}`,
+      ],
+      [
+        'both, PPE named once',
+        ['medicare', 'groups'],
+        '1912261025',
+        {},
+        undated('enrollments', 'orderRefer', 'optOuts', 'revocations', 'reassignments'),
+      ],
+      [
+        'both, one dataset unread',
+        ['medicare', 'groups'],
+        '1912261025',
+        { optOuts: unread },
+        `CMS Medicare data could not be read for: Opt Out Affidavits (optOuts). Omitted field(s) indicate unavailable data rather than absence; retry the call. ${undated('enrollments', 'orderRefer', 'revocations', 'reassignments')}`,
+      ],
+    ])('names the datasets read without a label for %s', async (_, include, npi, data, notice) => {
+      const cmsData = Object.fromEntries(
+        Object.entries(data).map(([key, answer]) => [CMS_DATASET_IDS[key as Key], answer]),
+      );
+      stubGroups({ cmsMeta: unlabeled, cmsData });
+      const { structured, text } = await medicareOf([npi], include);
+      expect(structured).not.toHaveProperty('cmsReleases');
+      expect(structured.notice).toBe(`${notice} Found 1.`);
+      expect(text).toContain(`> ${notice} Found 1.`);
+    });
+
+    it('names only the dataset whose label is missing, and repeats until it resolves', async () => {
+      const cmsMeta: Record<string, unknown> = {
+        [CMS_DATASET_IDS.orderRefer]: () => new Response('missing', { status: 404 }),
+      };
+      stubGroups({ cmsMeta });
+      for (let call = 0; call < 2; call++) {
+        const { structured } = await medicareOf(['1912261025']);
+        expect(structured.notice).toBe(`${undated('orderRefer')} Found 1.`);
+        expect(Object.keys(structured.cmsReleases ?? {})).toEqual([
+          'enrollments',
+          'optOuts',
+          'revocations',
+        ]);
+      }
+      delete cmsMeta[CMS_DATASET_IDS.orderRefer];
+      const { structured } = await medicareOf(['1912261025']);
+      expect(structured.cmsReleases?.orderRefer).toBe('Order and Referring Dec 22, 2026');
+      expect(structured).not.toHaveProperty('notice');
+    });
+
+    it('says nothing without a record or an include', async () => {
+      stubGroups({ cmsMeta: unlabeled, nppesByNpi: { '1407028269': null } });
+      const plain = await runToolContract(getProviderTool, { npis: '1912261025' });
+      expect(plain.structuredContent).not.toHaveProperty('notice');
+      const { structured } = await medicareOf(['1407028269'], ['medicare', 'groups']);
+      expect(structured.found).toEqual([]);
+      expect(structured.notice).not.toContain('release label');
+    });
+  });
+
+  describe('enrollment IDs and revalidation dates (#72, #83)', () => {
+    const DATE_NOTICE =
+      'Each revalidation due date is the one CMS lists for that enrollment alone. Past dates stay listed, and CMS does not report whether the revalidation happened, so a past date shows neither a lapsed nor a completed revalidation.';
+    const several = {
+      [CMS_DATASET_IDS.enrollments]: [
+        ...cmsPpe,
+        ...loadCms<Record<string, string>[]>('several-enrollments-ppe.json'),
+      ],
+      [CMS_DATASET_IDS.reassignments]: loadCms<Record<string, string>[]>(
+        'several-enrollments-reassignment.json',
+      ),
+    };
+
+    /** The practices list as the text renders it, from its label to the next blank line. */
+    function practices(text: string): string[] {
+      const lines = text.split('\n');
+      const start = lines.indexOf('**Medicare group practices:**');
+      return lines.slice(start + 1, lines.indexOf('', start));
+    }
+
+    it('gives each affiliation its own enrollment IDs and dates on both surfaces, from the same requests', async () => {
+      const spy = stubGroups({ cmsData: several });
+      const result = await runToolContract(getProviderTool, {
+        npis: '1083346050',
+        include: ['groups'],
+      });
+      expect(result.isError).not.toBe(true);
+      expect(spy.counts()).toMatchObject({ nppesCalls: 1, cmsDataCalls: 2, cmsMetaCalls: 2 });
+
+      const structured = result.structuredContent as {
+        found: Array<{ groups?: unknown[] }>;
+        notice?: string;
+      };
+      const wa = [{ enrollmentId: 'I20220824000157', revalidationDue: 'TBD' }];
+      const id = [{ enrollmentId: 'I20250523002229', revalidationDue: 'TBD' }];
+      expect(structured.found[0]?.groups).toEqual([
+        {
+          npi: '1326005851',
+          enrollmentId: 'O20040212000971',
+          name: 'Community Health Association Of Spokane',
+          state: 'WA',
+          reassignments: 348,
+          revalidationDue: '2027-01-31',
+          individualEnrollments: wa,
+        },
+        {
+          npi: '1861867426',
+          enrollmentId: 'O20250630001014',
+          name: 'Meza Consulting Llc',
+          state: 'ID',
+          reassignments: 26,
+          revalidationDue: 'TBD',
+          individualEnrollments: id,
+        },
+        {
+          npi: '1932725215',
+          enrollmentId: 'O20200715002977',
+          name: 'Meza Post Acute And Long Term Care Pllc',
+          state: 'ID',
+          reassignments: 26,
+          revalidationDue: '2026-07-31',
+          individualEnrollments: id,
+        },
+        {
+          npi: '1932725215',
+          enrollmentId: 'O20230324002606',
+          name: 'Meza Post Acute And Long Term Care Pllc',
+          state: 'WA',
+          reassignments: 26,
+          revalidationDue: 'TBD',
+          individualEnrollments: wa,
+        },
+        {
+          npi: '1558408104',
+          enrollmentId: 'O20040317000253',
+          name: 'Arthritis Northwest Pllc',
+          state: 'WA',
+          reassignments: 14,
+          revalidationDue: 'TBD',
+          individualEnrollments: wa,
+        },
+      ]);
+      expect(structured.notice).toBe(`${DATE_NOTICE} Found 1.`);
+
+      const text = textOf(result.content);
+      expect(practices(text)).toEqual([
+        '- Community Health Association Of Spokane — NPI 1326005851 — WA — 348 reassignments — group enrollment O20040212000971 — revalidation due date 2027-01-31',
+        '  - Individual enrollment I20220824000157 — revalidation due date TBD',
+        '- Meza Consulting Llc — NPI 1861867426 — ID — 26 reassignments — group enrollment O20250630001014 — revalidation due date TBD',
+        '  - Individual enrollment I20250523002229 — revalidation due date TBD',
+        '- Meza Post Acute And Long Term Care Pllc — NPI 1932725215 — ID — 26 reassignments — group enrollment O20200715002977 — revalidation due date 2026-07-31',
+        '  - Individual enrollment I20250523002229 — revalidation due date TBD',
+        '- Meza Post Acute And Long Term Care Pllc — NPI 1932725215 — WA — 26 reassignments — group enrollment O20230324002606 — revalidation due date TBD',
+        '  - Individual enrollment I20220824000157 — revalidation due date TBD',
+        '- Arthritis Northwest Pllc — NPI 1558408104 — WA — 14 reassignments — group enrollment O20040317000253 — revalidation due date TBD',
+        '  - Individual enrollment I20220824000157 — revalidation due date TBD',
+      ]);
+      expect(text).toContain(`> ${DATE_NOTICE} Found 1.`);
+    });
+
+    it('repeats one dated individual enrollment under each group, and lists two under one group', async () => {
+      stubGroups({ cmsData: several });
+      const result = await runToolContract(getProviderTool, {
+        npis: ['1275769465', '1003027319'],
+        include: ['groups'],
+      });
+      expect(result.isError).not.toBe(true);
+      const { found } = result.structuredContent as {
+        found: Array<{
+          groups?: Array<{
+            enrollmentId: string;
+            individualEnrollments?: unknown[];
+            revalidationDue?: string;
+          }>;
+        }>;
+      };
+      const carter = [{ enrollmentId: 'I20130924000002', revalidationDue: '2023-09-30' }];
+      expect(
+        found[0]?.groups?.map((g) => [g.enrollmentId, g.revalidationDue, g.individualEnrollments]),
+      ).toEqual([
+        ['O20040407001159', '2024-08-31', carter],
+        ['O20160802001226', 'TBD', carter],
+        ['O20031215000499', 'TBD', carter],
+      ]);
+      expect(found[1]?.groups).toHaveLength(2);
+      expect(found[1]?.groups?.[1]).toMatchObject({
+        enrollmentId: 'O20031119000948',
+        individualEnrollments: [
+          {
+            enrollmentId: 'I20070801000544',
+            revalidationDue: 'TBD',
+            state: 'HI',
+            specialty: 'Nurse Practitioner',
+          },
+          {
+            enrollmentId: 'I20150827002629',
+            revalidationDue: 'TBD',
+            state: 'HI',
+            specialty: 'Certified Clinical Nurse Specialist (Cns)',
+          },
+        ],
+      });
+
+      const lines = textOf(result.content).split('\n');
+      expect(
+        lines.filter(
+          (l) =>
+            l === '  - Individual enrollment I20130924000002 — revalidation due date 2023-09-30',
+        ),
+      ).toHaveLength(3);
+      const kaiser = lines.findIndex((l) => l.startsWith('- Kaiser Foundation Health Plan Inc — '));
+      expect(lines.slice(kaiser + 1, kaiser + 3)).toEqual([
+        '  - Individual enrollment I20070801000544 — HI — Nurse Practitioner — revalidation due date TBD',
+        '  - Individual enrollment I20150827002629 — HI — Certified Clinical Nurse Specialist (Cns) — revalidation due date TBD',
+      ]);
+    });
+
+    it('adds the date caveat to other guidance, for an individual date alone too, and never for TBD or a blank', async () => {
+      const spokane = loadCms<Record<string, string>[]>('spokane-reassignment.json');
+      const [scripps] = spokane.filter((r) => r['Individual NPI'] === '1912261025');
+      const noticeFor = async (cells: Record<string, string>, npis: string[]) => {
+        initCmsDataService();
+        stubGroups({
+          nppesByNpi: { '1558408104': orgRecordFor('1558408104', 'ARTHRITIS NORTHWEST PLLC') },
+          cmsData: { [CMS_DATASET_IDS.reassignments]: [{ ...scripps, ...cells }] },
+        });
+        const result = await runToolContract(getProviderTool, { npis, include: ['groups'] });
+        expect(result.isError).not.toBe(true);
+        return (result.structuredContent as { notice?: string }).notice;
+      };
+
+      expect(await noticeFor({ 'Individual Due Date': '09/30/2023' }, ['1912261025'])).toBe(
+        `${DATE_NOTICE} Found 1.`,
+      );
+      const both = await noticeFor({ 'Group Due Date': '09/30/2023' }, [
+        '1912261025',
+        '1558408104',
+      ]);
+      expect(both).toContain('use npi_search_providers with group_npi');
+      expect(both).toContain(DATE_NOTICE);
+      expect(await noticeFor({}, ['1912261025'])).toBeUndefined();
+      expect(
+        await noticeFor({ 'Group Due Date': '', 'Individual Due Date': ' ' }, ['1912261025']),
+      ).toBeUndefined();
+    });
   });
 });

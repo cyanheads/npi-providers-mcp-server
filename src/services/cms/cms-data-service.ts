@@ -1,8 +1,9 @@
 /**
  * @fileoverview Keyless CMS Data API v1 client (`https://data.cms.gov/data-api/v1`)
  * with shared IN-filter URL chunking (<=100 IDs, <8,192 chars), size/offset pagination,
- * mandatory client-side column verification, `BoundedCache` release-label caching (6 h TTL),
- * deadline-clamped parallel Medicare batch queries, and reusable PPE enrollment lookups.
+ * mandatory client-side column verification, deadline-clamped parallel Medicare and group
+ * batches, and cached group rosters. Enrollments are found by the NPI CMS prints and, through the
+ * companion files, by the others an enrollment lists.
  * @module services/cms/cms-data-service
  */
 
@@ -10,25 +11,27 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { BoundedCache, fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import { enrollmentsListing } from './additional-npis.js';
+import { trimmed } from './cell-text.js';
+import { parseCmsJson } from './cms-json.js';
+import { DatasetResourceReader, type ReadBounds } from './dataset-resources.js';
+import { assembleMedicareBatch, buildEnrollmentNpiMap } from './medicare-status.js';
+import { assembleRoster, collectGroups, estimateRosterBytes } from './reassignments.js';
 import {
+  type AdditionalReadResult,
   CMS_DATASET_IDS,
   type CmsDataServiceOptions,
   type CmsDatasetKey,
   type CmsInQueryOptions,
   type CmsReleases,
+  type CompanionDatasetKey,
+  type DatasetReadResult,
   type FetchGroupsBatchOptions,
   type GroupBatchResult,
-  type GroupClinician,
-  type GroupPractice,
   type GroupRosterResult,
   MEDICARE_DATASET_KEYS,
   type MedicareBatchResult,
   type MedicareDatasetKey,
-  type MedicareEnrollment,
-  type MedicareOptOut,
-  type MedicareOrderRefer,
-  type MedicareRevocation,
-  type MedicareStatus,
   type RawCmsEnrollmentRow,
   type RawCmsOptOutRow,
   type RawCmsOrderReferRow,
@@ -51,9 +54,6 @@ const CMS_DEFAULT_PAGE_SIZE = 1000;
 /** Documented maximum page size used for group-roster Reassignment pagination. */
 const CMS_REASSIGNMENT_PAGE_SIZE = 5000;
 
-/** 6-hour TTL for `/dataset-resources/{id}` release labels in `BoundedCache`. */
-const RELEASE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-
 /** 30-minute TTL for compact deduplicated group rosters in `BoundedCache`. */
 const GROUP_ROSTER_CACHE_TTL_MS = 30 * 60 * 1000;
 
@@ -72,89 +72,12 @@ const MAX_PAGES_PER_CHUNK = 100;
 /** Reserved offset suffix for worst-case URL budget sizing during chunking. */
 const WORST_CASE_OFFSET = 9_999_999;
 
-function trimmed(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const t = value.trim();
-  return t.length > 0 ? t : undefined;
-}
-
 function uniqueNonEmpty(values: readonly string[]): string[] {
   return [...new Set(values.map((v) => v.trim()).filter((v) => v.length > 0))];
 }
 
-function parseNonNegativeInt(value: unknown): number | undefined {
-  const t = trimmed(value);
-  if (!t || !/^\d+$/.test(t)) return undefined;
-  const parsed = Number.parseInt(t, 10);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
-}
-
-function compareAscii(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function estimateStringBytes(value: string | undefined): number {
-  return value === undefined ? 0 : 24 + value.length * 2;
-}
-
-/** Estimate memory footprint of a cached {@link GroupRosterResult} for `BoundedCache`. */
-function estimateRosterBytes(roster: GroupRosterResult): number {
-  let bytes =
-    128 +
-    estimateStringBytes(roster.cmsReleases.enrollments) +
-    estimateStringBytes(roster.cmsReleases.reassignments);
-  if (roster.kind === 'roster') {
-    for (const c of roster.clinicians) {
-      bytes +=
-        64 +
-        estimateStringBytes(c.npi) +
-        estimateStringBytes(c.name) +
-        estimateStringBytes(c.specialty) +
-        estimateStringBytes(c.state);
-    }
-  }
-  return bytes;
-}
-
-function buildEnrollmentNpiMap(rows: readonly RawCmsEnrollmentRow[]): Map<string, string> {
-  const byId = new Map<string, string>();
-  for (const row of rows) {
-    const id = trimmed(row.ENRLMT_ID);
-    const npi = trimmed(row.NPI);
-    if (id !== undefined && npi !== undefined && !byId.has(id)) {
-      byId.set(id, npi);
-    }
-  }
-  return byId;
-}
-
-function parseYesNo(value: unknown): boolean | undefined {
-  const t = trimmed(value)?.toUpperCase();
-  if (t === 'Y') return true;
-  if (t === 'N') return false;
-  return undefined;
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** Parse a CMS HTTP 200 body as JSON, classifying HTML error pages and invalid JSON as transient. */
-function parseCmsJson(text: string, label: string): unknown {
-  if (/^\s*<(?:!doctype\s+html|html[\s>])/i.test(text)) {
-    throw serviceUnavailable(`CMS Data API (${label}) returned HTML instead of JSON.`);
-  }
-  try {
-    return JSON.parse(text);
-  } catch (cause) {
-    throw serviceUnavailable(
-      `Failed to parse CMS Data API (${label}) response as JSON.`,
-      undefined,
-      {
-        cause,
-      },
-    );
-  }
 }
 
 /** Validate a CMS dataset `/data` response as a JSON array of plain row objects. */
@@ -174,15 +97,6 @@ function validateCmsRows(parsed: unknown, datasetId: string): Record<string, unk
     }
   }
   return parsed as Record<string, unknown>[];
-}
-
-/** Extract the trimmed `data[0].name` release label from a `/dataset-resources/{id}` body. */
-function extractReleaseName(parsed: unknown): string | undefined {
-  if (!isPlainObject(parsed) || !Array.isArray(parsed.data) || parsed.data.length === 0) {
-    return undefined;
-  }
-  const first = parsed.data[0];
-  return isPlainObject(first) ? trimmed(first.name) : undefined;
 }
 
 /**
@@ -245,116 +159,42 @@ export function chunkInQueryValues(
   return chunks;
 }
 
-function normalizeEnrollment(row: RawCmsEnrollmentRow): MedicareEnrollment {
-  const state = trimmed(row.STATE_CD);
-  const type = trimmed(row.PROVIDER_TYPE_DESC);
-  const code = trimmed(row.PROVIDER_TYPE_CD);
-  const canBill = code === undefined ? undefined : !code.startsWith('33');
+/** One dataset, read by the values of one column. */
+interface DatasetQuery {
+  column: string;
+  deadlineAtMs?: number;
+  key: CmsDatasetKey;
+  operation: string;
+  /** Defaults to `ctx.signal`. */
+  signal?: AbortSignal;
+  values: readonly string[];
+}
+
+function boundsOf(deadlineAtMs: number | undefined): ReadBounds {
+  return deadlineAtMs === undefined ? {} : { deadlineAtMs };
+}
+
+/** A Medicare batch with nothing in it: no NPI was asked about, or no time was left to read. */
+function unreadMedicareBatch(failedDatasets: readonly MedicareDatasetKey[]): MedicareBatchResult {
   return {
-    ...(state !== undefined ? { state } : {}),
-    ...(type !== undefined ? { type } : {}),
-    ...(canBill !== undefined ? { canBill } : {}),
+    additionalNpiGaps: [],
+    byNpi: new Map(),
+    cmsReleases: {},
+    failedDatasets: [...failedDatasets],
+    undatedDatasets: [],
   };
 }
 
-function normalizeOrderRefer(row: RawCmsOrderReferRow): MedicareOrderRefer {
-  const partB = parseYesNo(row.PARTB);
-  const dme = parseYesNo(row.DME);
-  const homeHealth = parseYesNo(row.HHA);
-  const powerMobility = parseYesNo(row.PMD);
-  const hospice = parseYesNo(row.HOSPICE);
+/** A groups batch with nothing in it: no NPI was asked about, or Reassignment was not read. */
+function unreadGroupBatch(reassignmentFailed: boolean): GroupBatchResult {
   return {
-    ...(partB !== undefined ? { partB } : {}),
-    ...(dme !== undefined ? { dme } : {}),
-    ...(homeHealth !== undefined ? { homeHealth } : {}),
-    ...(powerMobility !== undefined ? { powerMobility } : {}),
-    ...(hospice !== undefined ? { hospice } : {}),
+    byNpi: new Map(),
+    cmsReleases: {},
+    ppeJoinFailed: false,
+    reassignmentFailed,
+    undatedDatasets: [],
   };
 }
-
-/** Normalize an Opt Out row while strictly withholding street address, city, and ZIP columns. */
-function normalizeOptOut(row: RawCmsOptOutRow): MedicareOptOut {
-  const state = trimmed(row['State Code']);
-  const specialty = trimmed(row.Specialty);
-  const effectiveDate = trimmed(row['Optout Effective Date']);
-  const endDate = trimmed(row['Optout End Date']);
-  const eligibleToOrderRefer = parseYesNo(row['Eligible to Order and Refer']);
-  const lastUpdated = trimmed(row['Last Updated']);
-  return {
-    ...(state !== undefined ? { state } : {}),
-    ...(specialty !== undefined ? { specialty } : {}),
-    ...(effectiveDate !== undefined ? { effectiveDate } : {}),
-    ...(endDate !== undefined ? { endDate } : {}),
-    ...(eligibleToOrderRefer !== undefined ? { eligibleToOrderRefer } : {}),
-    ...(lastUpdated !== undefined ? { lastUpdated } : {}),
-  };
-}
-
-function optOutTupleKey(item: MedicareOptOut): string {
-  return JSON.stringify([
-    item.state ?? null,
-    item.specialty ?? null,
-    item.effectiveDate ?? null,
-    item.endDate ?? null,
-    item.eligibleToOrderRefer ?? null,
-    item.lastUpdated ?? null,
-  ]);
-}
-
-function normalizeRevocation(row: RawCmsRevocationRow): MedicareRevocation {
-  const state = trimmed(row.STATE_CD);
-  const type = trimmed(row.PROVIDER_TYPE_DESC);
-  const reason = trimmed(row.REVOCATION_RSN);
-  const effectiveDate = trimmed(row.REVOCATION_EFCTV_DT);
-  const barEndDate = trimmed(row.REENROLLMENT_BAR_EXPRTN_DT);
-  return {
-    ...(state !== undefined ? { state } : {}),
-    ...(type !== undefined ? { type } : {}),
-    ...(reason !== undefined ? { reason } : {}),
-    ...(effectiveDate !== undefined ? { effectiveDate } : {}),
-    ...(barEndDate !== undefined ? { barEndDate } : {}),
-  };
-}
-
-function revocationTupleKey(item: MedicareRevocation): string {
-  return JSON.stringify([
-    item.state ?? null,
-    item.type ?? null,
-    item.reason ?? null,
-    item.effectiveDate ?? null,
-    item.barEndDate ?? null,
-  ]);
-}
-
-function groupByNpi<TRaw extends { NPI?: string }, TItem>(
-  uniqueNpis: readonly string[],
-  rows: readonly TRaw[],
-  normalize: (row: TRaw) => TItem,
-  dedupeKey?: (item: TItem) => string,
-): Map<string, TItem[]> {
-  const byNpi = new Map<string, TItem[]>(uniqueNpis.map((npi) => [npi, []]));
-  const seenByNpi = dedupeKey ? new Map<string, Set<string>>() : undefined;
-  for (const row of rows) {
-    const npi = trimmed(row.NPI);
-    const bucket = npi ? byNpi.get(npi) : undefined;
-    if (!bucket || !npi) continue;
-    const item = normalize(row);
-    if (dedupeKey && seenByNpi) {
-      let seen = seenByNpi.get(npi);
-      if (!seen) {
-        seen = new Set();
-        seenByNpi.set(npi, seen);
-      }
-      const key = dedupeKey(item);
-      if (seen.has(key)) continue;
-      seen.add(key);
-    }
-    bucket.push(item);
-  }
-  return byNpi;
-}
-
-type DatasetReadResult<T> = { ok: true; release?: string; rows: T[] } | { ok: false };
 
 /** Keyless CMS Data API service for Medicare participation and group-practice lookups. */
 export class CmsDataService {
@@ -363,7 +203,7 @@ export class CmsDataService {
   private readonly groupRosterCache: BoundedCache<GroupRosterResult>;
   private readonly now: () => number;
   private readonly reassignmentPageSize: number;
-  private readonly releaseCache: BoundedCache<string>;
+  private readonly resources: DatasetResourceReader;
 
   constructor(
     baseUrl: string = CMS_DATA_API_BASE_URL,
@@ -374,20 +214,18 @@ export class CmsDataService {
     this.defaultPageSize = options?.pageSize ?? CMS_DEFAULT_PAGE_SIZE;
     this.reassignmentPageSize = options?.reassignmentPageSize ?? CMS_REASSIGNMENT_PAGE_SIZE;
     this.now = options?.now ?? (() => Date.now());
-    this.releaseCache = new BoundedCache<string>({
-      name: 'cms-dataset-releases',
-      maxBytes: 256 * 1024,
-      maxEntries: 64,
-      ttlMs: RELEASE_CACHE_TTL_MS,
-      ...(options?.now ? { now: options.now } : {}),
-    });
+    this.resources = new DatasetResourceReader(this.baseUrl, timeoutMs, this.now);
     this.groupRosterCache = new BoundedCache<GroupRosterResult>({
       name: 'cms-group-rosters',
       maxBytes: GROUP_ROSTER_CACHE_MAX_BYTES,
       maxEntries: GROUP_ROSTER_CACHE_MAX_ENTRIES,
-      ttlMs: GROUP_ROSTER_CACHE_TTL_MS,
+      // A roster that lacks what a file or a row would have given is not kept, so the next call can.
+      ttlMs: (roster) =>
+        roster.companionUnread || (roster.kind === 'roster' && roster.printedNpisUnread)
+          ? 0
+          : GROUP_ROSTER_CACHE_TTL_MS,
       sizeOf: estimateRosterBytes,
-      ...(options?.now ? { now: options.now } : {}),
+      now: this.now,
     });
   }
 
@@ -479,95 +317,13 @@ export class CmsDataService {
   }
 
   /**
-   * Read a dataset's release label (`data[0].name`) from `/dataset-resources/{id}`,
-   * cached in `BoundedCache` for 6 hours. Returns `undefined` gracefully on metadata
-   * failure or deadline exhaustion without discarding valid data rows; always rethrows
-   * cancellation on the active signal (`signal ?? ctx.signal`).
-   */
-  async getReleaseLabel(
-    datasetId: string,
-    ctx: Context,
-    deadlineAtMs?: number,
-    signal?: AbortSignal,
-  ): Promise<string | undefined> {
-    const baseSignal = signal ?? ctx.signal;
-    baseSignal.throwIfAborted();
-    const cached = this.releaseCache.get(datasetId);
-    if (cached !== undefined) return cached;
-
-    const remainingMs = deadlineAtMs === undefined ? undefined : deadlineAtMs - this.now();
-    if (remainingMs !== undefined && remainingMs <= 0) return undefined;
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let callerSignal = baseSignal;
-    if (remainingMs !== undefined) {
-      const deadlineController = new AbortController();
-      timer = setTimeout(
-        () => deadlineController.abort(new DOMException('CMS metadata timeout', 'TimeoutError')),
-        remainingMs,
-      );
-      callerSignal = AbortSignal.any([baseSignal, deadlineController.signal]);
-    }
-
-    try {
-      return await this.releaseCache.getOrLoad(
-        datasetId,
-        async (loadSignal) => {
-          const url = new URL(`${this.baseUrl}/dataset-resources/${encodeURIComponent(datasetId)}`);
-          const parsed = await withRetry(
-            async ({ signal: attemptSignal, remainingMs: attemptRemainingMs }) => {
-              const perAttemptMs = Math.min(this.timeoutMs, attemptRemainingMs);
-              if (perAttemptMs <= 0) {
-                throw timeout('CMS dataset metadata request timed out.', {
-                  reason: 'cms_deadline_exceeded',
-                  datasetId,
-                });
-              }
-              const response = await fetchWithTimeout(url, perAttemptMs, ctx, {
-                signal: attemptSignal,
-              });
-              return parseCmsJson(await response.text(), 'dataset-resources');
-            },
-            {
-              operation: `cms.datasetResources.${datasetId}`,
-              context: ctx,
-              baseDelayMs: 250,
-              maxRetries: 1,
-              signal: loadSignal,
-              deadlineMs: this.timeoutMs,
-            },
-          );
-          const name = extractReleaseName(parsed);
-          if (!name) {
-            throw serviceUnavailable(
-              `CMS dataset-resources response for ${datasetId} lacked data[0].name.`,
-              { datasetId },
-            );
-          }
-          return name;
-        },
-        { signal: callerSignal },
-      );
-    } catch (err) {
-      if (baseSignal.aborted) throw err;
-      ctx.log.warning('CMS dataset release metadata lookup failed.', {
-        datasetId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return undefined;
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
-  }
-
-  /**
    * Fetch `ENRLMT_ID` -> `NPI` mappings from Public Provider Enrollment (chunked <=100 IDs/URL).
    * Reusable by group-practice joins (`Group Enrollment ID` -> organization NPI).
    */
   async fetchEnrollmentsByIds(
     enrollmentIds: readonly string[],
     ctx: Context,
-    deadlineAtMs?: number,
+    bounds: ReadBounds = {},
   ): Promise<Map<string, string>> {
     const rows = await this.queryByColumnValues<RawCmsEnrollmentRow>(
       {
@@ -575,178 +331,125 @@ export class CmsDataService {
         column: 'ENRLMT_ID',
         values: enrollmentIds,
         operation: 'cms.ppe.byEnrollmentId',
-        ...(deadlineAtMs !== undefined ? { deadlineAtMs } : {}),
+        ...bounds,
       },
       ctx,
     );
     return buildEnrollmentNpiMap(rows);
   }
 
+  /** Rows and release label of one dataset, read together. */
   private async readDataset<T extends Record<string, unknown>>(
-    params: {
-      column: string;
-      deadlineAtMs?: number;
-      key: CmsDatasetKey;
-      operation: string;
-      values: readonly string[];
-    },
+    query: DatasetQuery,
     ctx: Context,
   ): Promise<DatasetReadResult<T>> {
-    const datasetId = CMS_DATASET_IDS[params.key];
-    const [rowsResult, release] = await Promise.all([
-      this.queryByColumnValues<T>(
-        {
-          datasetId,
-          column: params.column,
-          values: params.values,
-          operation: params.operation,
-          ...(params.deadlineAtMs !== undefined ? { deadlineAtMs: params.deadlineAtMs } : {}),
-        },
-        ctx,
-      ).then(
-        (rows) => ({ ok: true as const, rows }),
-        (err: unknown) => {
-          if (ctx.signal.aborted) throw err;
-          ctx.log.warning('CMS dataset lookup failed.', {
-            dataset: params.key,
-            datasetId,
-            error: err instanceof Error ? err.message : String(err),
-          });
-          return { ok: false as const };
-        },
-      ),
-      this.getReleaseLabel(datasetId, ctx, params.deadlineAtMs),
+    const [rows, release] = await Promise.all([
+      this.tryQuery<T>(query, ctx),
+      this.resources.release(query.key, ctx, boundsOf(query.deadlineAtMs)),
     ]);
-
     ctx.signal.throwIfAborted();
-    if (!rowsResult.ok) return { ok: false };
-    return {
-      ok: true,
-      rows: rowsResult.rows,
-      ...(release !== undefined ? { release } : {}),
-    };
+    if (!rows) return { ok: false };
+    return { ok: true, rows, ...(release !== undefined ? { release } : {}) };
   }
 
-  private startMedicareReads(uniqueNpis: readonly string[], ctx: Context, deadlineAtMs?: number) {
-    const deadline = deadlineAtMs !== undefined ? { deadlineAtMs } : {};
-    return {
-      enrollments: this.readDataset<RawCmsEnrollmentRow>(
-        {
-          key: 'enrollments',
-          column: 'NPI',
-          values: uniqueNpis,
-          operation: 'cms.medicare.enrollments',
-          ...deadline,
-        },
-        ctx,
-      ),
-      orderRefer: this.readDataset<RawCmsOrderReferRow>(
-        {
-          key: 'orderRefer',
-          column: 'NPI',
-          values: uniqueNpis,
-          operation: 'cms.medicare.orderRefer',
-          ...deadline,
-        },
-        ctx,
-      ),
-      optOuts: this.readDataset<RawCmsOptOutRow>(
-        {
-          key: 'optOuts',
-          column: 'NPI',
-          values: uniqueNpis,
-          operation: 'cms.medicare.optOuts',
-          ...deadline,
-        },
-        ctx,
-      ),
-      revocations: this.readDataset<RawCmsRevocationRow>(
-        {
-          key: 'revocations',
-          column: 'NPI',
-          values: uniqueNpis,
-          operation: 'cms.medicare.revocations',
-          ...deadline,
-        },
-        ctx,
-      ),
-    };
+  /** Rows an answer can be given without: `undefined` when they can't be read in time. */
+  private async tryQuery<T extends Record<string, unknown>>(
+    { key, ...query }: DatasetQuery,
+    ctx: Context,
+  ): Promise<T[] | undefined> {
+    const datasetId = CMS_DATASET_IDS[key];
+    try {
+      return await this.queryByColumnValues<T>({ datasetId, ...query }, ctx);
+    } catch (err) {
+      if ((query.signal ?? ctx.signal).aborted) throw err;
+      ctx.log.warning('CMS dataset lookup failed.', {
+        dataset: key,
+        datasetId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return undefined;
+    }
   }
 
-  private assembleMedicareBatch(
-    uniqueNpis: readonly string[],
-    enrollmentsRes: DatasetReadResult<RawCmsEnrollmentRow>,
-    orderReferRes: DatasetReadResult<RawCmsOrderReferRow>,
-    optOutsRes: DatasetReadResult<RawCmsOptOutRow>,
-    revocationsRes: DatasetReadResult<RawCmsRevocationRow>,
-  ): MedicareBatchResult {
-    const failedDatasets: MedicareDatasetKey[] = [];
-    const cmsReleases: CmsReleases = {};
+  /**
+   * The enrollments that list each NPI as an additional one, by the dataset's companion file.
+   * `undefined` when that file can't be read in time.
+   */
+  private async findAdditionalEnrollments(
+    key: CompanionDatasetKey,
+    npis: readonly string[],
+    ctx: Context,
+    bounds: ReadBounds,
+  ): Promise<Map<string, string[]> | undefined> {
+    const file = await this.resources.additionalNpis(key, ctx, bounds);
+    return file && enrollmentsListing(file, npis);
+  }
 
-    if (!enrollmentsRes.ok) failedDatasets.push('enrollments');
-    else if (enrollmentsRes.release !== undefined) cmsReleases.enrollments = enrollmentsRes.release;
+  /** Rows of those enrollments, read by ID. Nothing is requested when no NPI is listed. */
+  private async readAdditionalRows<T extends Record<string, unknown>>(
+    key: CompanionDatasetKey,
+    npis: readonly string[],
+    ctx: Context,
+    deadlineAtMs?: number,
+  ): Promise<AdditionalReadResult<T>> {
+    const bounds = boundsOf(deadlineAtMs);
+    const idsByNpi = await this.findAdditionalEnrollments(key, npis, ctx, bounds);
+    if (!idsByNpi) return { ok: false };
+    const rows = await this.tryQuery<T>(
+      {
+        key,
+        column: 'ENRLMT_ID',
+        values: [...idsByNpi.values()].flat(),
+        operation: `cms.medicare.${key}.byEnrollmentId`,
+        ...bounds,
+      },
+      ctx,
+    );
+    return rows ? { ok: true, idsByNpi, rows } : { ok: false, idsByNpi };
+  }
 
-    if (!orderReferRes.ok) failedDatasets.push('orderRefer');
-    else if (orderReferRes.release !== undefined) cmsReleases.orderRefer = orderReferRes.release;
-
-    if (!optOutsRes.ok) failedDatasets.push('optOuts');
-    else if (optOutsRes.release !== undefined) cmsReleases.optOuts = optOutsRes.release;
-
-    if (!revocationsRes.ok) failedDatasets.push('revocations');
-    else if (revocationsRes.release !== undefined) cmsReleases.revocations = revocationsRes.release;
-
-    const byNpi = new Map<string, MedicareStatus>();
-    if (failedDatasets.length === MEDICARE_DATASET_KEYS.length) {
-      return { byNpi, cmsReleases, failedDatasets };
-    }
-
-    const enrollmentNpiById = enrollmentsRes.ok
-      ? buildEnrollmentNpiMap(enrollmentsRes.rows)
-      : undefined;
-    const enrollmentsByNpi = enrollmentsRes.ok
-      ? groupByNpi(uniqueNpis, enrollmentsRes.rows, normalizeEnrollment)
-      : undefined;
-
-    const orderReferByNpi = new Map<string, MedicareOrderRefer | null>();
-    if (orderReferRes.ok) {
-      for (const npi of uniqueNpis) orderReferByNpi.set(npi, null);
-      for (const row of orderReferRes.rows) {
-        const npi = trimmed(row.NPI);
-        if (npi && orderReferByNpi.get(npi) === null) {
-          orderReferByNpi.set(npi, normalizeOrderRefer(row));
-        }
-      }
-    }
-
-    const optOutsByNpi = optOutsRes.ok
-      ? groupByNpi(uniqueNpis, optOutsRes.rows, normalizeOptOut, optOutTupleKey)
-      : undefined;
-    const revocationsByNpi = revocationsRes.ok
-      ? groupByNpi(uniqueNpis, revocationsRes.rows, normalizeRevocation, revocationTupleKey)
-      : undefined;
-
-    for (const npi of uniqueNpis) {
-      const status: MedicareStatus = {};
-      if (enrollmentsByNpi) status.enrollments = enrollmentsByNpi.get(npi) ?? [];
-      if (orderReferRes.ok) status.orderRefer = orderReferByNpi.get(npi) ?? null;
-      if (optOutsByNpi) status.optOuts = optOutsByNpi.get(npi) ?? [];
-      if (revocationsByNpi) status.revocations = revocationsByNpi.get(npi) ?? [];
-      byNpi.set(npi, status);
-    }
-
-    return {
-      byNpi,
-      cmsReleases,
-      failedDatasets,
-      ...(enrollmentNpiById ? { enrollmentNpiById } : {}),
-    };
+  /**
+   * Start every read of a Medicare batch. `enrollments` settles with the rows that print an NPI,
+   * without waiting for the companion file, so a groups join can reuse them at once.
+   */
+  private startMedicareBatch(npis: readonly string[], ctx: Context, deadlineAtMs?: number) {
+    const read = <T extends Record<string, unknown>>(key: MedicareDatasetKey) =>
+      this.readDataset<T>(
+        {
+          key,
+          column: 'NPI',
+          values: npis,
+          operation: `cms.medicare.${key}`,
+          ...boundsOf(deadlineAtMs),
+        },
+        ctx,
+      );
+    const enrollments = read<RawCmsEnrollmentRow>('enrollments');
+    const batch = Promise.all([
+      enrollments,
+      read<RawCmsOrderReferRow>('orderRefer'),
+      read<RawCmsOptOutRow>('optOuts'),
+      read<RawCmsRevocationRow>('revocations'),
+      this.readAdditionalRows<RawCmsEnrollmentRow>('enrollments', npis, ctx, deadlineAtMs),
+      this.readAdditionalRows<RawCmsRevocationRow>('revocations', npis, ctx, deadlineAtMs),
+    ]).then(([printed, orderRefer, optOuts, revocations, moreEnrollments, moreRevocations]) =>
+      assembleMedicareBatch(npis, {
+        enrollments: printed,
+        orderRefer,
+        optOuts,
+        revocations,
+        additional: { enrollments: moreEnrollments, revocations: moreRevocations },
+      }),
+    );
+    return { batch, enrollments };
   }
 
   /**
    * Fetch all four Medicare participation datasets in parallel for a batch of `found` NPIs,
    * bounded by `deadlineAtMs`. Each dataset degrades independently: a failed dataset is
-   * omitted from `byNpi` and `cmsReleases` and listed in `failedDatasets`. Caller
-   * cancellation (`ctx.signal`) always rethrows untouched.
+   * omitted from `byNpi` and `cmsReleases` and listed in `failedDatasets`. Enrollments and
+   * revocations that list an NPI as an additional one are included, and `additionalNpiGaps` names
+   * what could not be checked. Caller cancellation (`ctx.signal`) always rethrows untouched.
    */
   async fetchMedicareBatch(
     npis: readonly string[],
@@ -755,34 +458,14 @@ export class CmsDataService {
   ): Promise<MedicareBatchResult> {
     ctx.signal.throwIfAborted();
     const uniqueNpis = uniqueNonEmpty(npis);
-    if (uniqueNpis.length === 0) {
-      return { byNpi: new Map(), cmsReleases: {}, failedDatasets: [] };
-    }
-
+    if (uniqueNpis.length === 0) return unreadMedicareBatch([]);
     if (deadlineAtMs !== undefined && deadlineAtMs - this.now() <= 0) {
-      return {
-        byNpi: new Map(),
-        cmsReleases: {},
-        failedDatasets: [...MEDICARE_DATASET_KEYS],
-      };
+      return unreadMedicareBatch(MEDICARE_DATASET_KEYS);
     }
 
-    const reads = this.startMedicareReads(uniqueNpis, ctx, deadlineAtMs);
-    const [enrollmentsRes, orderReferRes, optOutsRes, revocationsRes] = await Promise.all([
-      reads.enrollments,
-      reads.orderRefer,
-      reads.optOuts,
-      reads.revocations,
-    ]);
-
+    const batch = await this.startMedicareBatch(uniqueNpis, ctx, deadlineAtMs).batch;
     ctx.signal.throwIfAborted();
-    return this.assembleMedicareBatch(
-      uniqueNpis,
-      enrollmentsRes,
-      orderReferRes,
-      optOutsRes,
-      revocationsRes,
-    );
+    return batch;
   }
 
   private async resolveGroupsFromReassignments(
@@ -791,55 +474,18 @@ export class CmsDataService {
     ctx: Context,
     options?: FetchGroupsBatchOptions,
   ): Promise<GroupBatchResult> {
-    if (!reassignRes.ok) {
-      return {
-        byNpi: new Map(),
-        cmsReleases: {},
-        ppeJoinFailed: false,
-        reassignmentFailed: true,
-      };
-    }
+    if (!reassignRes.ok) return unreadGroupBatch(true);
 
     const cmsReleases: CmsReleases = {};
+    const undatedDatasets: CmsDatasetKey[] = [];
     if (reassignRes.release !== undefined) {
       cmsReleases.reassignments = reassignRes.release;
+    } else {
+      undatedDatasets.push('reassignments');
     }
 
-    // Deduplicate each clinician's groups by Group Enrollment ID, preserving distinct state enrollments.
-    interface PendingGroup {
-      groupEnrollmentId: string;
-      name: string;
-      reassignments?: number;
-      state?: string;
-    }
-    const pendingByNpi = new Map<string, PendingGroup[]>();
-    const seenGroupIdsByNpi = new Map<string, Set<string>>();
-    const allGroupEnrollmentIds = new Set<string>();
-    for (const npi of uniqueNpis) {
-      pendingByNpi.set(npi, []);
-      seenGroupIdsByNpi.set(npi, new Set());
-    }
-
-    for (const row of reassignRes.rows) {
-      const indivNpi = trimmed(row['Individual NPI']);
-      const groupEnrollmentId = trimmed(row['Group Enrollment ID']);
-      const name = trimmed(row['Group Legal Business Name']);
-      if (!indivNpi || !groupEnrollmentId || !name) continue;
-      const seen = seenGroupIdsByNpi.get(indivNpi);
-      if (!seen || seen.has(groupEnrollmentId)) continue;
-      seen.add(groupEnrollmentId);
-      allGroupEnrollmentIds.add(groupEnrollmentId);
-      const state = trimmed(row['Group State Code']);
-      const reassignments = parseNonNegativeInt(
-        row['Group Reassignments and Physician Assistants'],
-      );
-      pendingByNpi.get(indivNpi)?.push({
-        groupEnrollmentId,
-        name,
-        ...(state !== undefined ? { state } : {}),
-        ...(reassignments !== undefined ? { reassignments } : {}),
-      });
-    }
+    const byNpi = collectGroups(uniqueNpis, reassignRes.rows);
+    const allGroupEnrollmentIds = new Set([...byNpi.values()].flat().map((g) => g.enrollmentId));
 
     const enrollmentNpiById = new Map<string, string>(options?.knownEnrollmentNpiById);
     const missingIds = [...allGroupEnrollmentIds].filter((id) => !enrollmentNpiById.has(id));
@@ -859,7 +505,7 @@ export class CmsDataService {
         }
       } else {
         const [ppeJoinRes, ppeRelease] = await Promise.all([
-          this.fetchEnrollmentsByIds(missingIds, ctx, options?.deadlineAtMs).then(
+          this.fetchEnrollmentsByIds(missingIds, ctx, boundsOf(options?.deadlineAtMs)).then(
             (map) => ({ ok: true as const, map }),
             (err: unknown) => {
               if (ctx.signal.aborted) throw err;
@@ -874,7 +520,7 @@ export class CmsDataService {
             ? Promise.resolve(options.knownPpeRelease)
             : options?.ppeReleaseAttempted
               ? Promise.resolve(undefined)
-              : this.getReleaseLabel(CMS_DATASET_IDS.enrollments, ctx, options?.deadlineAtMs),
+              : this.resources.release('enrollments', ctx, boundsOf(options?.deadlineAtMs)),
         ]);
         ctx.signal.throwIfAborted();
         if (ppeJoinRes.ok) {
@@ -889,22 +535,14 @@ export class CmsDataService {
           }
         }
       }
+      if (!ppeJoinFailed && cmsReleases.enrollments === undefined) {
+        undatedDatasets.push('enrollments');
+      }
     }
 
-    const byNpi = new Map<string, GroupPractice[]>();
-    for (const [npi, pending] of pendingByNpi) {
-      byNpi.set(
-        npi,
-        pending.map(({ groupEnrollmentId, name, state, reassignments }) => {
-          const groupNpi = enrollmentNpiById.get(groupEnrollmentId);
-          return {
-            ...(groupNpi !== undefined ? { npi: groupNpi } : {}),
-            name,
-            ...(state !== undefined ? { state } : {}),
-            ...(reassignments !== undefined ? { reassignments } : {}),
-          };
-        }),
-      );
+    for (const group of [...byNpi.values()].flat()) {
+      const groupNpi = enrollmentNpiById.get(group.enrollmentId);
+      if (groupNpi !== undefined) group.npi = groupNpi;
     }
 
     return {
@@ -912,6 +550,7 @@ export class CmsDataService {
       cmsReleases,
       ppeJoinFailed,
       reassignmentFailed: false,
+      undatedDatasets,
     };
   }
 
@@ -928,24 +567,12 @@ export class CmsDataService {
   ): Promise<GroupBatchResult> {
     ctx.signal.throwIfAborted();
     const uniqueNpis = uniqueNonEmpty(individualNpis);
-    if (uniqueNpis.length === 0) {
-      return { byNpi: new Map(), cmsReleases: {}, ppeJoinFailed: false, reassignmentFailed: false };
-    }
-
+    if (uniqueNpis.length === 0) return unreadGroupBatch(false);
     if (options?.deadlineAtMs !== undefined && options.deadlineAtMs - this.now() <= 0) {
-      return { byNpi: new Map(), cmsReleases: {}, ppeJoinFailed: false, reassignmentFailed: true };
+      return unreadGroupBatch(true);
     }
 
-    const reassignRes = await this.readDataset<RawCmsReassignmentRow>(
-      {
-        key: 'reassignments',
-        column: 'Individual NPI',
-        values: uniqueNpis,
-        operation: 'cms.reassignments.byIndividualNpi',
-        ...(options?.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
-      },
-      ctx,
-    );
+    const reassignRes = await this.readAffiliations(uniqueNpis, ctx, options?.deadlineAtMs);
     return this.resolveGroupsFromReassignments(uniqueNpis, reassignRes, ctx, options);
   }
 
@@ -967,89 +594,57 @@ export class CmsDataService {
 
     if (deadlineAtMs !== undefined && deadlineAtMs - this.now() <= 0) {
       return {
-        medicare: {
-          byNpi: new Map(),
-          cmsReleases: {},
-          failedDatasets: uniqueAll.length > 0 ? [...MEDICARE_DATASET_KEYS] : [],
-        },
-        groups: {
-          byNpi: new Map(),
-          cmsReleases: {},
-          ppeJoinFailed: false,
-          reassignmentFailed: uniqueIndivs.length > 0,
-        },
+        medicare: unreadMedicareBatch(uniqueAll.length > 0 ? MEDICARE_DATASET_KEYS : []),
+        groups: unreadGroupBatch(uniqueIndivs.length > 0),
       };
     }
 
     if (uniqueAll.length === 0) {
-      const groups = await this.fetchGroupsBatch(
-        uniqueIndivs,
-        ctx,
-        deadlineAtMs !== undefined ? { deadlineAtMs } : undefined,
-      );
-      return { medicare: { byNpi: new Map(), cmsReleases: {}, failedDatasets: [] }, groups };
+      const groups = await this.fetchGroupsBatch(uniqueIndivs, ctx, boundsOf(deadlineAtMs));
+      return { medicare: unreadMedicareBatch([]), groups };
     }
 
-    const reads = this.startMedicareReads(uniqueAll, ctx, deadlineAtMs);
-    const groupsP: Promise<GroupBatchResult> =
-      uniqueIndivs.length > 0
-        ? Promise.all([
-            this.readDataset<RawCmsReassignmentRow>(
-              {
-                key: 'reassignments',
-                column: 'Individual NPI',
-                values: uniqueIndivs,
-                operation: 'cms.reassignments.byIndividualNpi',
-                ...(deadlineAtMs !== undefined ? { deadlineAtMs } : {}),
-              },
-              ctx,
-            ),
-            reads.enrollments,
-          ]).then(([reassignRes, enrollRes]) => {
-            const knownEnrollmentNpiById = enrollRes.ok
-              ? buildEnrollmentNpiMap(enrollRes.rows)
-              : undefined;
-            const knownPpeRelease = enrollRes.ok ? enrollRes.release : undefined;
-            return this.resolveGroupsFromReassignments(uniqueIndivs, reassignRes, ctx, {
-              ...(deadlineAtMs !== undefined ? { deadlineAtMs } : {}),
-              ...(knownEnrollmentNpiById ? { knownEnrollmentNpiById } : {}),
-              ...(knownPpeRelease !== undefined ? { knownPpeRelease } : {}),
-              ppeUnavailable: !enrollRes.ok,
-              ppeReleaseAttempted: true,
-            });
-          })
-        : Promise.resolve({
-            byNpi: new Map(),
-            cmsReleases: {},
-            ppeJoinFailed: false,
-            reassignmentFailed: false,
-          });
-
-    const [enrollmentsRes, orderReferRes, optOutsRes, revocationsRes, groups] = await Promise.all([
-      reads.enrollments,
-      reads.orderRefer,
-      reads.optOuts,
-      reads.revocations,
-      groupsP,
-    ]);
-
-    ctx.signal.throwIfAborted();
-    return {
-      medicare: this.assembleMedicareBatch(
-        uniqueAll,
-        enrollmentsRes,
-        orderReferRes,
-        optOutsRes,
-        revocationsRes,
-      ),
-      groups,
+    const { batch, enrollments } = this.startMedicareBatch(uniqueAll, ctx, deadlineAtMs);
+    const resolveGroups = async (): Promise<GroupBatchResult> => {
+      if (uniqueIndivs.length === 0) return unreadGroupBatch(false);
+      const [reassignRes, enrollRes] = await Promise.all([
+        this.readAffiliations(uniqueIndivs, ctx, deadlineAtMs),
+        enrollments,
+      ]);
+      return this.resolveGroupsFromReassignments(uniqueIndivs, reassignRes, ctx, {
+        ...boundsOf(deadlineAtMs),
+        ...(enrollRes.ok ? { knownEnrollmentNpiById: buildEnrollmentNpiMap(enrollRes.rows) } : {}),
+        ...(enrollRes.ok && enrollRes.release !== undefined
+          ? { knownPpeRelease: enrollRes.release }
+          : {}),
+        ppeUnavailable: !enrollRes.ok,
+        ppeReleaseAttempted: true,
+      });
     };
+
+    const [medicare, groups] = await Promise.all([batch, resolveGroups()]);
+    ctx.signal.throwIfAborted();
+    return { medicare, groups };
+  }
+
+  /** Each individual NPI's reassignment rows. */
+  private readAffiliations(npis: readonly string[], ctx: Context, deadlineAtMs?: number) {
+    return this.readDataset<RawCmsReassignmentRow>(
+      {
+        key: 'reassignments',
+        column: 'Individual NPI',
+        values: npis,
+        operation: 'cms.reassignments.byIndividualNpi',
+        ...boundsOf(deadlineAtMs),
+      },
+      ctx,
+    );
   }
 
   /**
    * Backfill missing `cmsReleases` entries on a warm cached roster when `/dataset-resources/`
-   * failed during its cold load. Reads `releaseCache` first so warm hits stay zero-request
-   * once labels resolve, and never fetches `reassignments` metadata when only PPE was queried.
+   * failed during its cold load. Labels are cached on their own, so warm hits stay zero-request
+   * once they resolve, and never fetches `reassignments` metadata when only PPE was queried.
    */
   private async backfillRosterReleases(
     roster: GroupRosterResult,
@@ -1063,10 +658,10 @@ export class CmsDataService {
 
     const [enrollments, reassignments] = await Promise.all([
       needEnrollments
-        ? this.getReleaseLabel(CMS_DATASET_IDS.enrollments, ctx, deadlineAtMs)
+        ? this.resources.release('enrollments', ctx, { deadlineAtMs })
         : Promise.resolve(roster.cmsReleases.enrollments),
       needReassignments
-        ? this.getReleaseLabel(CMS_DATASET_IDS.reassignments, ctx, deadlineAtMs)
+        ? this.resources.release('reassignments', ctx, { deadlineAtMs })
         : Promise.resolve(roster.cmsReleases.reassignments),
     ]);
     ctx.signal.throwIfAborted();
@@ -1083,6 +678,117 @@ export class CmsDataService {
       ...(reassignments !== undefined ? { reassignments } : {}),
     };
     return { ...roster, cmsReleases };
+  }
+
+  /**
+   * Read a roster from every `O*` enrollment that prints `groupNpi` or, by PPE's companion file,
+   * lists it as an additional NPI. The printed ones are read at once, without waiting for that
+   * file, so a slow one can delay the rest of the roster and never use up its time. The NPI printed
+   * on a listed enrollment only says whose it is, so a roster is given without it too.
+   */
+  private async loadRoster(
+    groupNpi: string,
+    ctx: Context,
+    bounds: Required<ReadBounds>,
+  ): Promise<GroupRosterResult> {
+    // Half the time at most, so that a slow companion file leaves enough to read what it lists,
+    // and a roster doesn't wait out the budget for the NPIs printed on those enrollments.
+    const companionBounds = {
+      ...bounds,
+      deadlineAtMs: (this.now() + bounds.deadlineAtMs) / 2,
+    };
+    let reassignRelease: Promise<string | undefined> | undefined;
+    const readReassignments = async (groupEnrollmentIds: readonly string[]) => {
+      if (groupEnrollmentIds.length === 0) return [];
+      reassignRelease ??= this.resources.release('reassignments', ctx, bounds);
+      const [rows] = await Promise.all([
+        this.queryByColumnValues<RawCmsReassignmentRow>(
+          {
+            datasetId: CMS_DATASET_IDS.reassignments,
+            column: 'Group Enrollment ID',
+            values: groupEnrollmentIds,
+            pageSize: this.reassignmentPageSize,
+            operation: 'cms.groupRoster.reassignments',
+            ...bounds,
+          },
+          ctx,
+        ),
+        reassignRelease,
+      ]);
+      return rows;
+    };
+    const organizationOnly = (ids: readonly string[]) => ids.filter((id) => id.startsWith('O'));
+
+    const printed = this.queryByColumnValues<RawCmsEnrollmentRow>(
+      {
+        datasetId: CMS_DATASET_IDS.enrollments,
+        column: 'NPI',
+        values: [groupNpi],
+        operation: 'cms.groupRoster.ppe',
+        ...bounds,
+      },
+      ctx,
+    ).then((rows) => {
+      const ids = uniqueNonEmpty(rows.map((row) => row.ENRLMT_ID ?? ''));
+      return { ids, organizationIds: organizationOnly(ids), rowCount: rows.length };
+    });
+    const listed = Promise.all([
+      this.findAdditionalEnrollments('enrollments', [groupNpi], ctx, companionBounds),
+      printed,
+    ]).then(([listing, { ids: printedIds }]) => {
+      const ids = (listing?.get(groupNpi) ?? []).filter((id) => !printedIds.includes(id));
+      return { ids, organizationIds: organizationOnly(ids), companionRead: listing !== undefined };
+    });
+
+    const [own, additional, ppeRelease, ownRows, additionalRows, listedRows] = await Promise.all([
+      printed,
+      listed,
+      this.resources.release('enrollments', ctx, bounds),
+      printed.then(({ organizationIds }) => readReassignments(organizationIds)),
+      listed.then(({ organizationIds }) => readReassignments(organizationIds)),
+      listed.then(({ organizationIds }) =>
+        this.tryQuery<RawCmsEnrollmentRow>(
+          {
+            key: 'enrollments',
+            column: 'ENRLMT_ID',
+            values: organizationIds,
+            operation: 'cms.groupRoster.ppeByEnrollmentId',
+            ...companionBounds,
+          },
+          ctx,
+        ),
+      ),
+    ]);
+    const npiById = buildEnrollmentNpiMap(listedRows ?? []);
+
+    const source = {
+      cmsReleases: ppeRelease !== undefined ? { enrollments: ppeRelease } : {},
+      ...(additional.companionRead ? {} : { companionUnread: true as const }),
+    };
+    const enrollmentCount = own.organizationIds.length + additional.organizationIds.length;
+    if (enrollmentCount === 0) {
+      if (own.rowCount > 0) return { kind: 'individual_only', ...source };
+      return additional.ids.length > 0
+        ? { kind: 'individual_only', additionalOnly: true, ...source }
+        : { kind: 'not_found', ...source };
+    }
+
+    const release = await reassignRelease;
+    return {
+      kind: 'roster',
+      ...assembleRoster([...ownRows, ...additionalRows], npiById),
+      additionalEnrollments: additional.organizationIds.map((enrollmentId) => {
+        const listedUnderNpi = npiById.get(enrollmentId);
+        return { enrollmentId, ...(listedUnderNpi !== undefined ? { listedUnderNpi } : {}) };
+      }),
+      enrollmentCount,
+      ...(listedRows ? {} : { printedNpisUnread: true as const }),
+      ...source,
+      cmsReleases: {
+        ...source.cmsReleases,
+        ...(release !== undefined ? { reassignments: release } : {}),
+      },
+    };
   }
 
   /**
@@ -1107,128 +813,11 @@ export class CmsDataService {
 
     return this.groupRosterCache.getOrLoad(
       groupNpi,
-      async (loadSignal) => {
-        const loadDeadlineAtMs = deadlineAtMs ?? this.now() + CMS_ROSTER_BUDGET_MS;
-        const [ppeRows, ppeRelease] = await Promise.all([
-          this.queryByColumnValues<RawCmsEnrollmentRow>(
-            {
-              datasetId: CMS_DATASET_IDS.enrollments,
-              column: 'NPI',
-              values: [groupNpi],
-              operation: 'cms.groupRoster.ppe',
-              deadlineAtMs: loadDeadlineAtMs,
-              signal: loadSignal,
-            },
-            ctx,
-          ),
-          this.getReleaseLabel(CMS_DATASET_IDS.enrollments, ctx, loadDeadlineAtMs, loadSignal),
-        ]);
-
-        const cmsReleases: Pick<CmsReleases, 'enrollments' | 'reassignments'> =
-          ppeRelease !== undefined ? { enrollments: ppeRelease } : {};
-
-        if (ppeRows.length === 0) {
-          return { kind: 'not_found', cmsReleases };
-        }
-
-        const orgEnrollmentIds: string[] = [];
-        const seenOrgIds = new Set<string>();
-        for (const row of ppeRows) {
-          const id = trimmed(row.ENRLMT_ID);
-          if (id?.startsWith('O') && !seenOrgIds.has(id)) {
-            seenOrgIds.add(id);
-            orgEnrollmentIds.push(id);
-          }
-        }
-
-        if (orgEnrollmentIds.length === 0) {
-          return { kind: 'individual_only', cmsReleases };
-        }
-
-        const [reassignRows, reassignRelease] = await Promise.all([
-          this.queryByColumnValues<RawCmsReassignmentRow>(
-            {
-              datasetId: CMS_DATASET_IDS.reassignments,
-              column: 'Group Enrollment ID',
-              values: orgEnrollmentIds,
-              pageSize: this.reassignmentPageSize,
-              operation: 'cms.groupRoster.reassignments',
-              deadlineAtMs: loadDeadlineAtMs,
-              signal: loadSignal,
-            },
-            ctx,
-          ),
-          this.getReleaseLabel(CMS_DATASET_IDS.reassignments, ctx, loadDeadlineAtMs, loadSignal),
-        ]);
-
-        if (reassignRelease !== undefined) {
-          cmsReleases.reassignments = reassignRelease;
-        }
-
-        interface SortableClinicianRow {
-          firstName: string;
-          firstUpper: string;
-          groupEnrollmentId: string;
-          individualEnrollmentId: string;
-          lastName: string;
-          lastUpper: string;
-          npi: string;
-          specialty?: string;
-          state?: string;
-        }
-
-        const parsedRows: SortableClinicianRow[] = [];
-        for (const row of reassignRows) {
-          const npi = trimmed(row['Individual NPI']);
-          if (!npi) continue;
-          const firstName = trimmed(row['Individual First Name']) ?? '';
-          const lastName = trimmed(row['Individual Last Name']) ?? '';
-          const specialty = trimmed(row['Individual Specialty Description']);
-          const state = trimmed(row['Individual State Code']);
-          parsedRows.push({
-            npi,
-            firstName,
-            lastName,
-            firstUpper: firstName.toUpperCase(),
-            lastUpper: lastName.toUpperCase(),
-            groupEnrollmentId: trimmed(row['Group Enrollment ID']) ?? '',
-            individualEnrollmentId: trimmed(row['Individual Enrollment ID']) ?? '',
-            ...(specialty !== undefined ? { specialty } : {}),
-            ...(state !== undefined ? { state } : {}),
-          });
-        }
-
-        parsedRows.sort(
-          (a, b) =>
-            compareAscii(a.lastUpper, b.lastUpper) ||
-            compareAscii(a.firstUpper, b.firstUpper) ||
-            compareAscii(a.npi, b.npi) ||
-            compareAscii(a.groupEnrollmentId, b.groupEnrollmentId) ||
-            compareAscii(a.individualEnrollmentId, b.individualEnrollmentId),
-        );
-
-        const clinicians: GroupClinician[] = [];
-        const seenNpis = new Set<string>();
-        for (const row of parsedRows) {
-          if (seenNpis.has(row.npi)) continue;
-          seenNpis.add(row.npi);
-          const name = [row.firstName, row.lastName].filter(Boolean).join(' ') || `NPI ${row.npi}`;
-          clinicians.push({
-            npi: row.npi,
-            name,
-            ...(row.specialty !== undefined ? { specialty: row.specialty } : {}),
-            ...(row.state !== undefined ? { state: row.state } : {}),
-          });
-        }
-
-        return {
-          kind: 'roster',
-          clinicians,
-          rawRowCount: parsedRows.length,
-          enrollmentCount: orgEnrollmentIds.length,
-          cmsReleases,
-        };
-      },
+      (signal) =>
+        this.loadRoster(groupNpi, ctx, {
+          deadlineAtMs: deadlineAtMs ?? this.now() + CMS_ROSTER_BUDGET_MS,
+          signal,
+        }),
       { signal: ctx.signal },
     );
   }

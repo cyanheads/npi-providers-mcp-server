@@ -13,6 +13,7 @@ import type { z } from '@cyanheads/mcp-ts-core';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import * as fc from 'fast-check';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { NuccReleaseSchema } from '@/mcp-server/provider-taxonomy.js';
 import { getProviderTool } from '@/mcp-server/tools/definitions/get-provider.tool.js';
 import { lookupTaxonomyTool } from '@/mcp-server/tools/definitions/lookup-taxonomy.tool.js';
 import { searchProvidersTool } from '@/mcp-server/tools/definitions/search-providers.tool.js';
@@ -41,6 +42,9 @@ type SearchOutput = z.infer<typeof searchProvidersTool.output>;
 type LookupOutput = z.infer<typeof lookupTaxonomyTool.output>;
 type Resolved = { code: string; description: string }[] | undefined;
 type SearchCmsReleases = { enrollments?: string; reassignments?: string } | undefined;
+type GroupEnrollments =
+  | { enrollmentId: string; listedUnderNpi?: string; revalidationDue?: string; state?: string }[]
+  | undefined;
 
 /** Joins a tool's content blocks the way the tests read them. */
 function textOf(blocks: readonly { type: string; text?: string }[]): string {
@@ -56,6 +60,9 @@ const resolvedSchema = searchProvidersTool.enrichment!.resolvedTaxonomies as z.Z
 const renderSearchCmsReleases = (releases: SearchCmsReleases) =>
   searchProvidersTool.enrichmentTrailer!.cmsReleases!.render!(releases);
 const searchCmsReleasesSchema = searchProvidersTool.enrichment!.cmsReleases as z.ZodType;
+const renderGroupEnrollments = (enrollments: GroupEnrollments) =>
+  searchProvidersTool.enrichmentTrailer!.groupEnrollments!.render!(enrollments);
+const groupEnrollmentsSchema = searchProvidersTool.enrichment!.groupEnrollments as z.ZodType;
 
 /**
  * Text pieces that parse as Markdown alone or beside authored text. Entities come whole
@@ -188,6 +195,7 @@ const GET_OUTPUT: GetOutput = {
       sex: S,
       soleProprietor: S,
       organizationalSubpart: S,
+      parentOrganizationLegalBusinessName: S,
       authorizedOfficial: {
         firstName: S,
         lastName: S,
@@ -210,6 +218,7 @@ const GET_OUTPUT: GetOutput = {
       ],
       addresses: [ADDRESS, { purpose: S, line1: S }],
       practiceLocations: [ADDRESS],
+      practiceLocationsPage: { total: 3, skip: 1, nextSkip: 2 },
       identifiers: [
         { code: S, description: S, identifier: S, issuer: S, state: S },
         { code: S, identifier: S },
@@ -256,9 +265,10 @@ const GET_OUTPUT: GetOutput = {
       ],
       medicare: {
         enrollments: [
-          { state: S, type: S, canBill: true },
+          { state: S, type: S, canBill: true, listedUnderNpi: S },
           { state: S, canBill: false },
           { type: S },
+          { listedUnderNpi: S },
         ],
         orderRefer: {
           partB: true,
@@ -279,8 +289,16 @@ const GET_OUTPUT: GetOutput = {
           { state: S, effectiveDate: S, eligibleToOrderRefer: false },
         ],
         revocations: [
-          { state: S, type: S, reason: S, effectiveDate: S, barEndDate: S },
+          {
+            state: S,
+            type: S,
+            reason: S,
+            effectiveDate: S,
+            barEndDate: S,
+            listedUnderNpi: S,
+          },
           { state: S, reason: S },
+          { listedUnderNpi: S },
         ],
       },
     },
@@ -292,6 +310,7 @@ const GET_OUTPUT: GetOutput = {
       taxonomies: [],
       addresses: [],
       practiceLocations: [],
+      practiceLocationsPage: { total: 0, skip: 0 },
       identifiers: [],
       otherNames: [],
       endpoints: [],
@@ -310,6 +329,7 @@ const GET_OUTPUT: GetOutput = {
       taxonomies: [],
       addresses: [],
       practiceLocations: [],
+      practiceLocationsPage: { total: 5, skip: 20 },
       identifiers: [],
       otherNames: [],
       endpoints: [],
@@ -317,9 +337,26 @@ const GET_OUTPUT: GetOutput = {
         enrollments: [{ state: S }],
       },
       groups: [
-        { npi: S, name: S, state: S, reassignments: 42 },
-        { name: S, state: S, reassignments: 1 },
-        { name: S },
+        {
+          npi: S,
+          enrollmentId: S,
+          name: S,
+          state: S,
+          reassignments: 42,
+          revalidationDue: S,
+          individualEnrollments: [
+            { enrollmentId: S, revalidationDue: S, state: S, specialty: S },
+            { enrollmentId: S, revalidationDue: S, specialty: S },
+          ],
+        },
+        {
+          enrollmentId: S,
+          name: S,
+          state: S,
+          reassignments: 1,
+          individualEnrollments: [{ enrollmentId: S }],
+        },
+        { enrollmentId: S, name: S },
       ],
     },
     {
@@ -330,12 +367,14 @@ const GET_OUTPUT: GetOutput = {
       taxonomies: [],
       addresses: [],
       practiceLocations: [],
+      practiceLocationsPage: { total: 0, skip: 0 },
       identifiers: [],
       otherNames: [],
       endpoints: [],
       groups: [],
     },
   ],
+  nuccRelease: { version: S, published: S },
   cmsReleases: {
     enrollments: S,
     orderRefer: S,
@@ -361,8 +400,13 @@ const SEARCH_OUTPUT: SearchOutput = {
       city: S,
       state: S,
       postalCode: S,
-      matchedLocation: { city: S, state: S, postalCode: S },
-      practiceAddress: { line1: S, line2: S, city: S, state: S, postalCode: S },
+      countryCode: S,
+      matchedLocation: { city: S, state: S, postalCode: S, countryCode: S },
+      practiceAddress: { line1: S, line2: S, city: S, state: S, postalCode: S, countryCode: S },
+      enumerationDate: S,
+      lastUpdated: S,
+      organizationalSubpart: S,
+      parentOrganizationLegalBusinessName: S,
       taxonomies: [
         { code: S, description: S, primary: true, license: S, state: S, taxonomyGroup: S },
         { code: S, description: S, descriptionSource: 'nucc', primary: false },
@@ -381,6 +425,7 @@ const SEARCH_OUTPUT: SearchOutput = {
       state: S,
       matchedLocation: { postalCode: S },
       practiceAddress: { line2: S },
+      lastUpdated: S,
       taxonomies: [],
       matchedOtherName: { name: S },
       status: 'deactivated',
@@ -391,6 +436,25 @@ const SEARCH_OUTPUT: SearchOutput = {
       name: S,
       specialty: S,
       state: S,
+      individualEnrollments: [{ enrollmentId: S, revalidationDue: S }],
+    },
+    {
+      npi: S,
+      type: 'individual',
+      name: S,
+      specialty: S,
+      state: S,
+      individualEnrollments: [
+        {
+          enrollmentId: S,
+          revalidationDue: S,
+          state: S,
+          specialty: S,
+          groupEnrollmentIds: [S, S],
+        },
+        { enrollmentId: S, state: S, groupEnrollmentIds: [S] },
+        { enrollmentId: S },
+      ],
     },
   ],
 };
@@ -463,10 +527,34 @@ describe('format() Markdown read-back properties (#55)', () => {
     expect(await assertReadBack(resolvedSchema, template, renderResolved, 0x4e505254)).toBe(RUNS);
   });
 
+  it.each([
+    ['npi_search_providers', searchProvidersTool.enrichmentTrailer!.nuccRelease!.render!],
+    ['npi_lookup_taxonomy', lookupTaxonomyTool.enrichmentTrailer!.nuccRelease!.render!],
+  ])('the %s nuccRelease trailer reads back the version and month (#82)', async (_, render) => {
+    const template = { version: S, published: S };
+    expect(await assertReadBack(NuccReleaseSchema, template, render, 0x4e504e52)).toBe(RUNS);
+  });
+
   it('the searchProvidersTool cmsReleases trailer reads back enrollment and reassignment labels', async () => {
     const template: SearchCmsReleases = { enrollments: S, reassignments: S };
     expect(
       await assertReadBack(searchCmsReleasesSchema, template, renderSearchCmsReleases, 0x4e504352),
+    ).toBe(RUNS);
+  });
+
+  it.each<[string, NonNullable<GroupEnrollments>]>([
+    ['one enrollment', [{ enrollmentId: S, listedUnderNpi: S, state: S, revalidationDue: S }]],
+    [
+      'several enrollments',
+      [
+        { enrollmentId: S, state: S, revalidationDue: S },
+        { enrollmentId: S, listedUnderNpi: S },
+        { enrollmentId: S },
+      ],
+    ],
+  ])('the groupEnrollments trailer reads back %s in full (#83)', async (_, template) => {
+    expect(
+      await assertReadBack(groupEnrollmentsSchema, template, renderGroupEnrollments, 0x4e504745),
     ).toBe(RUNS);
   });
 });
@@ -478,7 +566,11 @@ describe('bundled NUCC read-back (#55)', () => {
     for (const { code } of TAXONOMY_ENTRIES) {
       const result = await runToolContract(lookupTaxonomyTool, { mode: 'get', code });
       const output = result.structuredContent as LookupOutput;
-      expect(result.content).toEqual(lookupTaxonomyTool.format!(output));
+      expect(result.content.slice(0, -1)).toEqual(lookupTaxonomyTool.format!(output));
+      // The one trailer line is the bundled release (#82).
+      expect(textOf(result.content.slice(-1)).trim()).toBe(
+        '**NUCC release:** 26.1 (published 2026-07)',
+      );
       if (readBackMismatch(lookupTaxonomyTool.output, output, renderLookup)) failing.push(code);
       entries++;
     }
