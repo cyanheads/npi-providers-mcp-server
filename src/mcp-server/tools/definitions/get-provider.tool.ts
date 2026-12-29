@@ -136,7 +136,7 @@ export function createGetProviderTool(clampLimits: boolean) {
         .date()
         .optional()
         .describe(
-          'Last day covered by the latest weekly CMS file applied on top of that report. Omitted when none was applied. The notice names any earlier dates whose file was missing.',
+          'Last day covered by the latest weekly CMS file applied on top of that report. Omitted when none was applied. The notice names any dates, later ones included, whose file is missing.',
         ),
       nuccRelease: NuccReleaseSchema.optional().describe(
         'The bundled NUCC release behind the descriptions marked descriptionSource "nucc". Present only when a found record has one.',

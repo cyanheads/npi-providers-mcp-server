@@ -306,7 +306,7 @@ export function createSearchProvidersTool(clampLimits: boolean) {
       {
         reason: 'unmatched_taxonomy_description',
         code: JsonRpcErrorCode.ValidationError,
-        when: 'The registry found no taxonomy for the description sent (its error 14): taxonomy_description, or the text a specialty resolved to, starts no classification or specialization in the registry\'s wording. The combined "Classification, Specialization" text never matches. When the text sent is the search text of a bundled NUCC code, the error carries its own recovery naming the broader classification to search, or a related one to browse for.',
+        when: 'The registry found no taxonomy for the description sent (its error 14): taxonomy_description, or the text a specialty resolved to, starts no classification or specialization in the registry\'s wording. The combined "Classification, Specialization" text never matches. When the text sent is the search text of a bundled NUCC code, the error carries its own recovery naming the broader classification to search, or a related one to browse for. A "*" after text that contains a period or "(" also carries its own, to send the text without it.',
         recovery:
           'Find the taxonomy with npi_lookup_taxonomy mode resolve and pass its code as taxonomy_description, or describe the specialty in plain language as specialty.',
         // Raised by the NPPES service's Errors[]-on-200 mapping (error 14), not by this handler.
