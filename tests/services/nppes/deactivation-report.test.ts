@@ -4,7 +4,7 @@
  * @module tests/services/nppes/deactivation-report.test
  */
 import { setImmediate } from 'node:timers/promises';
-import { strToU8, zipSync } from 'fflate';
+import { strToU8, unzipSync, zipSync } from 'fflate';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { findDeactivation } from '@/services/nppes/deactivation-evidence.js';
 import {
@@ -269,7 +269,16 @@ it('distinguishes HTTP/network download failures and unreadable reports while lo
 
 it('leaves the event loop turning while it reads a long monthly report (#81)', async () => {
   const rows = Array.from({ length: 20_000 }, (_, i) => [numberedNpi(i), '12/14/2026'] as const);
-  const archive = monthlyArchive(rows);
+  // Inflating takes turns too, over a thousand here. A stored member takes none, so every turn
+  // counted below is one the reader gave up.
+  const stored = (archive: Uint8Array): Buffer => {
+    const members = Object.entries(unzipSync(archive)).map(([name, body]) => [
+      name,
+      name.endsWith('.xlsx') ? stored(body) : body,
+    ]);
+    return Buffer.from(zipSync(Object.fromEntries(members), { level: 0 }));
+  };
+  const archive = stored(monthlyArchive(rows));
   let turns = 0;
   let reading = true;
   const counting = (async () => {
