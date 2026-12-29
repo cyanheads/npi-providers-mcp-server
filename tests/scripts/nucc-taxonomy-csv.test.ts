@@ -8,8 +8,8 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { TAXONOMY_ENTRIES } from '@/services/taxonomy/taxonomy-data.js';
-import { buildTaxonomyEntries, parseCsv } from '../../scripts/nucc-taxonomy-csv.js';
+import { NUCC_RELEASE, TAXONOMY_ENTRIES } from '@/services/taxonomy/taxonomy-data.js';
+import { buildTaxonomyEntries, nuccReleaseOf, parseCsv } from '../../scripts/nucc-taxonomy-csv.js';
 
 const HEADER = 'Code,Grouping,Classification,Specialization,Definition,Notes,Display Name,Section';
 
@@ -47,6 +47,32 @@ function csv(rows: Row[]): string {
 function byCode(rows: Row[]) {
   return new Map(buildTaxonomyEntries(csv(rows)).map((entry) => [entry.code, entry]));
 }
+
+describe('nuccReleaseOf (#82)', () => {
+  // https://github.com/cyanheads/npi-providers-mcp-server/issues/82
+  it.each([
+    ['261', '26.1', '2026-07'],
+    ['250', '25.0', '2025-01'],
+    ['100', '10.0', '2010-01'],
+    ['91', '9.1', '2009-07'],
+  ])('reads file digits %s as version %s, published %s', (digits, version, published) => {
+    expect(nuccReleaseOf(digits)).toEqual({ version, published });
+  });
+
+  it.each(['262', '269', '26', '1', '', '26.1', 'v261', '2610', '061', '261 '])(
+    'throws on "%s", which names no January or July release',
+    (digits) => {
+      expect(() => nuccReleaseOf(digits)).toThrow(`NUCC file version "${digits}"`);
+    },
+  );
+
+  it('the generated release is the one the bundled CSV file name states', () => {
+    const files = readdirSync(join(import.meta.dirname, '../../src/services/taxonomy/data'));
+    const digits = files.flatMap((f) => /^nucc_taxonomy_(\d+)\.csv$/.exec(f)?.[1] ?? []);
+    expect(digits).toHaveLength(1);
+    expect(NUCC_RELEASE).toEqual(nuccReleaseOf(digits[0] as string));
+  });
+});
 
 describe('buildTaxonomyEntries', () => {
   it('converts only known markup without changing other bytes', () => {

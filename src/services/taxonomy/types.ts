@@ -16,6 +16,17 @@ export type TaxonomySection = 'Individual' | 'Non-Individual';
 export type TaxonomyStatus = 'active' | 'inactive';
 
 /**
+ * The NUCC release the bundled entries come from. NUCC publishes each January and July, and a
+ * release takes effect three months later (April 1, October 1).
+ */
+export interface NuccRelease {
+  /** The month NUCC published the release, `YYYY-MM`; not the date it takes effect. */
+  published: string;
+  /** NUCC's version, e.g. `26.1`. */
+  version: string;
+}
+
+/**
  * A single NUCC Healthcare Provider Taxonomy entry: every upstream column, trimmed,
  * plus the `status` and `replacedBy` fields the bundle generator derives from them.
  */

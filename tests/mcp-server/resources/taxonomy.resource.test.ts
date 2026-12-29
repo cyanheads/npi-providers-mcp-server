@@ -7,6 +7,7 @@ import type { McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { taxonomyResource } from '@/mcp-server/resources/definitions/taxonomy.resource.js';
+import { TAXONOMY_ENTRIES } from '@/services/taxonomy/taxonomy-data.js';
 import { initTaxonomyService } from '@/services/taxonomy/taxonomy-service.js';
 
 beforeAll(() => {
@@ -54,6 +55,19 @@ describe('taxonomyResource', () => {
       'Source:  Health Professions Career and Education Directory, American Medical Association [1/1/2007: new]',
     );
   });
+
+  it.each(['363LP0808X', '1744G0900X'])(
+    'returns the %s entry unchanged beside the bundled NUCC release (#82)',
+    async (code) => {
+      const result = await taxonomyResource.handler(
+        taxonomyResource.params!.parse({ code }),
+        ctx(),
+      );
+      const { nuccRelease, ...entry } = result as Record<string, unknown>;
+      expect(nuccRelease).toEqual({ version: '26.1', published: '2026-07' });
+      expect(entry).toEqual(TAXONOMY_ENTRIES.find((e) => e.code === code));
+    },
+  );
 
   it('omits notes for a code with an empty Notes cell (#11)', async () => {
     const read = (code: string) =>

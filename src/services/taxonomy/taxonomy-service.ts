@@ -589,7 +589,7 @@ export function taxonomyNamesOf(entry: TaxonomyEntry): string[] {
 }
 
 /** A NUCC taxonomy code, upper case: three digits, six letters or digits, `X`. */
-const NUCC_CODE = /^\d{3}[A-Z0-9]{6}X$/;
+export const NUCC_CODE = /^\d{3}[A-Z0-9]{6}X$/;
 
 /** What a `taxonomy_description` value names (`TaxonomyService.decodeTaxonomyDescription`). */
 export type TaxonomyDescriptionDecode =
@@ -673,10 +673,12 @@ function foldAnd(normalized: string): string {
  * "Speech, Language & Hearing"), while a filter cutting through an "and" ("language an") or a
  * word beside one ("e and", "and H") keeps exactly its plain match: once "and" is dropped, a
  * word fragment would match inside almost any name. A bare "and" keeps its substring match
- * rather than matching everything.
+ * rather than matching everything. A filter with no Latin letter or digit ("&", "漢字")
+ * normalizes to the empty string, a substring of every name, so it matches nothing.
  */
 function groupingFilter(filter: string): (grouping: string) => boolean {
   const plain = normalize(filter);
+  if (plain === '') return () => false;
   const folded = foldAnd(plain);
   return (grouping) => {
     const name = normalize(grouping);
@@ -927,7 +929,8 @@ export class TaxonomyService {
    * so paging a grouping larger than a single page never skips or duplicates an entry across
    * calls.
    *   - `grouping` is a case-insensitive substring; whole words also match with "and" compared
-   *     like "&", without narrowing any plain match (`groupingFilter`).
+   *     like "&", without narrowing any plain match (`groupingFilter`). A filter with no Latin
+   *     letter or digit matches nothing.
    *   - `classification` is a case-insensitive exact name, "and" folded — a substring would let
    *     "Urology" pull in "Psychiatry & Neurology". A filter that folds to nothing ("&", "and")
    *     names no classification and matches nothing.

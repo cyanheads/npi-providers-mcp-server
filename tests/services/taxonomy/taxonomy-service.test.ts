@@ -953,6 +953,26 @@ describe('TaxonomyService', () => {
       },
     );
 
+    // https://github.com/cyanheads/npi-providers-mcp-server/issues/73
+    it.each(['&', '!!!', '—', '*', '漢字', 'Кардиолог', '\u200b', ' '])(
+      'a grouping with no Latin letter or digit matches nothing: "%s" (#73)',
+      (filter) => {
+        expect(codes({ grouping: filter })).toEqual([]);
+        expect(svc.listGroupings({ grouping: filter })).toEqual([]);
+        expect(svc.listClassifications({ grouping: filter })).toEqual([]);
+      },
+    );
+
+    it.each(['ＮＵＲＳＩＮＧ', 'nürsing', '漢字 nursing', '—nursing—'])(
+      'a grouping keeps matching on the letters it does have: "%s" (characterization)',
+      (filter) => {
+        expect(codes({ grouping: filter })).toEqual(
+          groupingCodes(...substringGroupings('nursing')),
+        );
+        expect(svc.listGroupings({ grouping: filter })).toHaveLength(4);
+      },
+    );
+
     it.each(['&', 'and', 'AND', ' and & and '])(
       'a classification that folds to nothing matches nothing: "%s"',
       (filter) => {

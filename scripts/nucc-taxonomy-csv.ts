@@ -5,7 +5,27 @@
  * @module scripts/nucc-taxonomy-csv
  */
 
-import type { TaxonomyEntry } from '../src/services/taxonomy/types.js';
+import type { NuccRelease, TaxonomyEntry } from '../src/services/taxonomy/types.js';
+
+/**
+ * The release a NUCC CSV holds, from the digits in its file name (`nucc_taxonomy_261.csv`):
+ * the last digit is the minor version, `0` for a January publication and `1` for a July one,
+ * and the digits before it the major version, the year less 2000. The CSV itself states no
+ * version. A release NUCC lists again six months later keeps its name, so it keeps its first
+ * month. Throws on any other last digit, since no month is known for it.
+ */
+export function nuccReleaseOf(fileDigits: string): NuccRelease {
+  const [, major, minor] = /^([1-9]\d?)([01])$/.exec(fileDigits) ?? [];
+  if (!major || !minor) {
+    throw new Error(
+      `NUCC file version "${fileDigits}" is not a major version followed by 0 (January) or 1 (July)`,
+    );
+  }
+  return {
+    version: `${major}.${minor}`,
+    published: `20${major.padStart(2, '0')}-${minor === '0' ? '01' : '07'}`,
+  };
+}
 
 /** Minimal RFC 4180 CSV parser — handles quoted fields, embedded commas, and `""` escapes. */
 export function parseCsv(text: string): string[][] {

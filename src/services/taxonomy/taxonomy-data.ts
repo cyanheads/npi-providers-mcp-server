@@ -17,7 +17,10 @@
  * See the repository NOTICE file.
  */
 
-import type { TaxonomyEntry } from './types.js';
+import type { NuccRelease, TaxonomyEntry } from './types.js';
+
+/** The NUCC release the entries below come from, derived from the CSV's file name. */
+export const NUCC_RELEASE: NuccRelease = { version: '26.1', published: '2026-07' };
 
 /** All 883 NUCC taxonomy entries, sorted by code. */
 export const TAXONOMY_ENTRIES: readonly TaxonomyEntry[] = [

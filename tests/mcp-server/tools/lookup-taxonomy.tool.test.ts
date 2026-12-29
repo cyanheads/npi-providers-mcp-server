@@ -55,14 +55,14 @@ describe('lookupTaxonomyTool', () => {
   });
 
   it.each([
-    { mode: 'resolve', code: '' },
-    { mode: 'resolve', grouping: '' },
+    { mode: 'resolve', code: '207RC0000X' },
+    { mode: 'resolve', grouping: 'physicians' },
     { mode: 'resolve', section: 'Individual' },
-    { mode: 'browse', query: '' },
-    { mode: 'browse', code: '' },
+    { mode: 'browse', query: 'nurse' },
+    { mode: 'browse', code: '207RC0000X' },
     { mode: 'get', limit: 20 },
-    { mode: 'get', query: '' },
-    { mode: 'get', grouping: '' },
+    { mode: 'get', query: 'nurse' },
+    { mode: 'get', grouping: 'physicians' },
     { mode: 'get', section: 'Individual' },
   ] as const)('rejects wrong-mode fields before missing arguments/defaults: %j', async (input) => {
     const result = await runToolContract(lookupTaxonomyTool, input);
@@ -343,7 +343,7 @@ describe('lookupTaxonomyTool', () => {
 
   it('format: renders empty and multi-entry results, including definitions', () => {
     expect(lookupTaxonomyTool.format!({ matches: [] })).toEqual([
-      { type: 'text', text: 'No taxonomy entries matched.' },
+      { type: 'text', text: 'No taxonomy entries on this page.' },
     ]);
     const blocks = lookupTaxonomyTool.format!({
       matches: [
@@ -509,15 +509,16 @@ describe('lookupTaxonomyTool inactive codes (#16)', () => {
     expect(structured.error?.message).not.toMatch(/inactive/i);
   });
 
-  it('resolve: skip past an inactive-only match set is an empty page, not no_match (characterization)', async () => {
+  it('resolve: an inactive-only match set is no_match at a nonzero skip too, not a page past the end (#74)', async () => {
     const { isError, structured } = await run({
       mode: 'resolve',
       query: 'graphics designer',
       skip: 20,
     });
-    expect(isError).toBe(false);
-    expect(structured.matches).toEqual([]);
-    expect(structured.notice).toMatch(/No more matches beyond skip=20/);
+    expect(isError).toBe(true);
+    expect(structured).not.toHaveProperty('matches');
+    expect(structured.error?.data?.reason).toBe('no_match');
+    expect(structured.error?.message).toContain('1744G0900X');
   });
 
   it('resolve: truncation counts only active matches and pages contiguously', async () => {
@@ -615,7 +616,7 @@ describe('lookupTaxonomyTool resolve ranking and matching (#10, #20, #21, #22)',
     expect(isError).toBe(false);
     expect(structured.matches).toEqual([]);
     expect(structured.notice).toMatch(/No more matches beyond skip=5/);
-    expect(text).toContain('No taxonomy entries matched.');
+    expect(text).toContain('No taxonomy entries on this page.');
   });
 
   it('resolve: "urologist" returns no Neurology entry, and a nonsense term still fails no_match', async () => {
@@ -991,7 +992,7 @@ describe('lookupTaxonomyTool browse lists and classification filter (#47)', () =
     expect(structured.notice).toBe(
       'No taxonomy entries matched the browse filters. Drop the grouping, classification, or section filter, or call mode browse with no filters to see all groupings.',
     );
-    expect(text).toContain('No taxonomy entries matched.');
+    expect(text).toContain('No taxonomy entries on this page.');
     expect(text).toContain(structured.notice);
   });
 
@@ -1026,15 +1027,15 @@ describe('lookupTaxonomyTool browse lists and classification filter (#47)', () =
       expect(structured.matches).toEqual([]);
       expect(structured).not.toHaveProperty('groupings');
       expect(structured.notice).toMatch(/^No taxonomy entries matched the browse filters\./);
-      expect(text).toContain('No taxonomy entries matched.');
+      expect(text).toContain('No taxonomy entries on this page.');
     },
   );
 
   it.each([
     { mode: 'resolve', query: 'nurse', classification: 'Internal Medicine' },
-    { mode: 'resolve', classification: '' },
+    { mode: 'resolve', classification: 'Internal Medicine' },
     { mode: 'get', code: '207RC0000X', classification: 'Internal Medicine' },
-    { mode: 'get', classification: '' },
+    { mode: 'get', classification: 'Internal Medicine' },
   ] as const)(
     'rejects classification outside browse before missing arguments: %j',
     async (input) => {
@@ -1103,8 +1104,378 @@ describe('lookupTaxonomyTool browse lists and classification filter (#47)', () =
           text.indexOf('## Classifications'),
         );
       }
-      if (matches.length === 0) expect(text).toContain('No taxonomy entries matched.');
+      if (matches.length === 0) expect(text).toContain('No taxonomy entries on this page.');
       else expect(text).toContain(`## Taxonomy matches (${matches.length})`);
     });
+  });
+});
+
+describe('lookupTaxonomyTool blank and textless fields (#73)', () => {
+  // https://github.com/cyanheads/npi-providers-mcp-server/issues/73
+  const TEXT_FIELDS = ['query', 'code', 'grouping', 'classification'] as const;
+  type TextField = (typeof TEXT_FIELDS)[number];
+  type Mode = 'resolve' | 'get' | 'browse';
+  /** A value each field accepts in its own mode. */
+  const REAL: Record<TextField, string> = {
+    query: 'cardiologist',
+    code: '207RC0000X',
+    grouping: 'physicians',
+    classification: 'Internal Medicine',
+  };
+  const OWN: Record<Mode, readonly TextField[]> = {
+    resolve: ['query'],
+    get: ['code'],
+    browse: ['grouping', 'classification'],
+  };
+  const EMPTY_BROWSE =
+    'No taxonomy entries matched the browse filters. Drop the grouping, classification, or section filter, or call mode browse with no filters to see all groupings.';
+  const errorOf = (structured: unknown) =>
+    (structured as { error: { code: number; message: string; data: ErrorData } }).error;
+  type ErrorData = { reason?: string; recovery?: { hint?: string } };
+
+  it.each(['resolve', 'get', 'browse'] as const)(
+    'mode %s: a blank text field reads as omitted beside every mix of blank, omitted, and real fields',
+    async (mode) => {
+      const states = [undefined, '', ' \u00a0\t\n', 'real'] as const;
+      let combinations = 0;
+      for (const query of states) {
+        for (const code of states) {
+          for (const grouping of states) {
+            for (const classification of states) {
+              const chosen = { query, code, grouping, classification };
+              const sent: Record<string, string> = {};
+              const real: Record<string, string> = {};
+              for (const field of TEXT_FIELDS) {
+                const state = chosen[field];
+                if (state === undefined) continue;
+                sent[field] = state === 'real' ? REAL[field] : state;
+                if (state === 'real') real[field] = REAL[field];
+              }
+              const actual = await run({ mode, ...sent });
+              const label = JSON.stringify({ mode, ...sent });
+              const foreign = Object.keys(real).filter(
+                (field) => !OWN[mode].includes(field as TextField),
+              );
+              if (foreign.length > 0) {
+                const error = errorOf(actual.structured);
+                expect(error.data.reason, label).toBe('wrong_mode_argument');
+                expect(error.message, label).toBe(
+                  `Mode "${mode}" does not accept: ${foreign.join(', ')}.`,
+                );
+              } else if (mode !== 'browse' && Object.keys(real).length === 0) {
+                expect(errorOf(actual.structured).data.reason, label).toBe('missing_argument');
+              } else {
+                expect(actual, label).toEqual(await run({ mode, ...real }));
+                expect(actual.isError, label).toBe(false);
+              }
+              combinations++;
+            }
+          }
+        }
+      }
+      expect(combinations).toBe(256);
+    },
+  );
+
+  it.each(['', ' '])(
+    'the form-client calls of the issue answer as without the "%s" fields',
+    async (blank) => {
+      const get = await run({
+        mode: 'get',
+        code: '363LP0808X',
+        query: blank,
+        classification: blank,
+        grouping: blank,
+      });
+      expect(get.structured.matches?.map((m) => m.code)).toEqual(['363LP0808X']);
+      const resolve = await run({ mode: 'resolve', query: 'nurse', code: blank });
+      expect(resolve.structured.matches).toHaveLength(20);
+      const browse = await run({ mode: 'browse', code: blank });
+      expect(browse.structured.matches).toHaveLength(20);
+      expect((browse.structured as { groupings?: unknown[] }).groupings).toHaveLength(29);
+      for (const field of ['grouping', 'classification'] as const) {
+        const all = await run({ mode: 'browse', [field]: blank });
+        expect((all.structured as { groupings?: unknown[] }).groupings).toHaveLength(29);
+      }
+    },
+  );
+
+  it.each([
+    { mode: 'resolve', classification: '' },
+    { mode: 'resolve', code: '', grouping: ' ' },
+    { mode: 'get', classification: '' },
+    { mode: 'get', grouping: ' ' },
+  ] as const)(
+    'a missing required field beside blank ones fails missing_argument: %j',
+    async (input) => {
+      const { isError, structured, text } = await run(input);
+      expect(isError).toBe(true);
+      expect(errorOf(structured).data.reason).toBe('missing_argument');
+      expect(text).toContain(`Mode "${input.mode}" requires a`);
+    },
+  );
+
+  it.each([
+    { mode: 'get', code: '207RC0000X', query: 'cardiologist' },
+    { mode: 'get', code: '207RC0000X', limit: 1 },
+    { mode: 'get', code: '207RC0000X', skip: 0 },
+    { mode: 'resolve', query: 'nurse', grouping: '!!!' },
+  ] as const)('a nonblank field of another mode still fails: %j', async (input) => {
+    const { isError, structured, text } = await run(input);
+    expect(isError).toBe(true);
+    expect(errorOf(structured).data.reason).toBe('wrong_mode_argument');
+    expect(text).toContain('does not accept:');
+  });
+
+  it.each(['!!!', '—', '漢字', '&', '*', '\u200b'])(
+    'browse: grouping "%s" has no letter or digit to compare, so it matches nothing',
+    async (grouping) => {
+      const { isError, structured, text } = await run({ mode: 'browse', grouping, limit: 1 });
+      expect(isError).toBe(false);
+      expect(structured.matches).toEqual([]);
+      expect(structured).not.toHaveProperty('groupings');
+      expect(structured).not.toHaveProperty('truncated');
+      expect(structured.notice).toBe(EMPTY_BROWSE);
+      expect(text).toContain(EMPTY_BROWSE);
+    },
+  );
+
+  it.each(['!!!', '&', 'and', '漢字'])(
+    'browse: classification "%s" stays an empty page, not an error',
+    async (classification) => {
+      const { isError, structured } = await run({ mode: 'browse', classification });
+      expect(isError).toBe(false);
+      expect(structured.matches).toEqual([]);
+      expect(structured.notice).toBe(EMPTY_BROWSE);
+    },
+  );
+
+  it.each([
+    ['and', 3],
+    ['a', 25],
+    ['Physiciáns', 1],
+    ['physicians!!!', 1],
+    ['漢字 nursing', 4],
+    ['Allopathic and Osteopathic Physicians', 1],
+  ] as const)(
+    'browse: grouping "%s" still reaches %i grouping(s) (characterization)',
+    async (grouping, count) => {
+      const { structured } = await run({ mode: 'browse', grouping, limit: 1 });
+      expect((structured as { groupings?: unknown[] }).groupings).toHaveLength(count);
+    },
+  );
+
+  it('resolve: a query with no letter or digit stays no_match (characterization)', async () => {
+    const { structured } = await run({ mode: 'resolve', query: '!!!' });
+    expect(errorOf(structured)).toMatchObject({
+      message: 'No taxonomy matched "!!!".',
+      data: { reason: 'no_match' },
+    });
+  });
+
+  it('get: finds all 883 codes in upper case, lower case, and padded (characterization)', async () => {
+    expect(TAXONOMY_ENTRIES).toHaveLength(883);
+    const missed: string[] = [];
+    for (const { code } of TAXONOMY_ENTRIES) {
+      for (const spelling of [code, code.toLowerCase(), `  ${code}\t`]) {
+        const { structured } = await run({ mode: 'get', code: spelling });
+        if (structured.matches?.[0]?.code !== code) missed.push(spelling);
+      }
+    }
+    expect(missed).toEqual([]);
+  });
+
+  it.each(['abc', '207RC0000', '207RC00000X', '207RC0000Z', '207RC0000X.', '2O7RC0000X', '—'])(
+    'get: "%s" is not shaped like a code, so it fails invalid_code_format naming the shape',
+    async (code) => {
+      const { isError, structured, text } = await run({ mode: 'get', code });
+      expect(isError).toBe(true);
+      const error = errorOf(structured);
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data.reason).toBe('invalid_code_format');
+      expect(error.message).toBe(`"${code}" is not in the NUCC taxonomy code format.`);
+      expect(error.data.recovery?.hint).toBe(
+        'A NUCC taxonomy code is three digits, six letters or digits, then X, in any case (e.g. "207RC0000X"). Correct the code, or find one with mode resolve or browse.',
+      );
+      expect(text).toContain('three digits, six letters or digits, then X');
+      expect(text).toContain('(reason invalid_code_format)');
+    },
+  );
+
+  it.each(['000000000X', '999zzz999x'])(
+    'get: "%s" is shaped like a code but unknown, so no_match says to check it or find one',
+    async (code) => {
+      const { structured, text } = await run({ mode: 'get', code });
+      const error = errorOf(structured);
+      expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(error.data.reason).toBe('no_match');
+      expect(error.message).toBe(`No taxonomy entry for code "${code}".`);
+      expect(error.data.recovery?.hint).toBe(
+        'Check the code for a typo, or find a valid one with mode resolve or browse.',
+      );
+      expect(text).toContain('Check the code for a typo');
+      expect(text).not.toContain('broader term');
+    },
+  );
+});
+
+describe('lookupTaxonomyTool pages past the end and queries with no match (#74)', () => {
+  // https://github.com/cyanheads/npi-providers-mcp-server/issues/74
+  type ErrorBody = { message: string; data: { reason: string; recovery: { hint: string } } };
+  const errorOf = (structured: unknown) => (structured as { error: ErrorBody }).error;
+
+  it.each([
+    [{ mode: 'browse', skip: 882 }, 1, undefined],
+    [
+      { mode: 'browse', skip: 883 },
+      0,
+      'No more entries beyond skip=883: browse matched 883 in all.',
+    ],
+    [
+      { mode: 'browse', skip: 884 },
+      0,
+      'No more entries beyond skip=884: browse matched 883 in all.',
+    ],
+    [{ mode: 'browse', grouping: 'physicians', skip: 238 }, 0, 'browse matched 238 in all.'],
+    [{ mode: 'browse', classification: 'Legal Medicine', skip: 1 }, 1, undefined],
+    [{ mode: 'browse', classification: 'Legal Medicine', skip: 2 }, 0, 'browse matched 2 in all.'],
+    [{ mode: 'resolve', query: 'cardiologist', skip: 11 }, 1, undefined],
+    [
+      { mode: 'resolve', query: 'cardiologist', skip: 12 },
+      0,
+      'No more matches beyond skip=12: the query matched 12 in all.',
+    ],
+    [
+      { mode: 'resolve', query: 'cardiologist', skip: 13 },
+      0,
+      'No more matches beyond skip=13: the query matched 12 in all.',
+    ],
+  ] as const)(
+    '%j returns %i entries and reports the count once past it',
+    async (input, count, notice) => {
+      const { isError, structured, text } = await run(input);
+      expect(isError).toBe(false);
+      expect(structured.matches).toHaveLength(count);
+      expect(structured).not.toHaveProperty('truncated');
+      if (notice === undefined) {
+        expect(structured).not.toHaveProperty('notice');
+        return;
+      }
+      expect(structured.notice).toContain(notice);
+      expect(structured.notice).toMatch(/ Lower skip, or omit it to page from the start\.$/);
+      expect(text.split('\n')[0]).toBe('No taxonomy entries on this page.');
+      expect(text).toContain(structured.notice);
+    },
+  );
+
+  it.each([
+    ['Graphics Designer', /1744G0900X Graphics Designer \(no replacement named\)/],
+    ['astronaut', /^No taxonomy matched "astronaut"\.$/],
+    ['doctor', /names no specialty on its own/],
+  ])('resolve: "%s" fails no_match the same way at every skip', async (query, message) => {
+    const first = await run({ mode: 'resolve', query });
+    expect(errorOf(first.structured).data.reason).toBe('no_match');
+    expect(errorOf(first.structured).message).toMatch(message);
+    for (const skip of [1, 5, 1000]) {
+      expect(await run({ mode: 'resolve', query, skip })).toEqual(first);
+    }
+  });
+
+  it('browse: filters that match nothing say so at every skip', async () => {
+    const first = await run({ mode: 'browse', grouping: 'zzz' });
+    expect(first.structured.notice).toBe(
+      'No taxonomy entries matched the browse filters. Drop the grouping, classification, or section filter, or call mode browse with no filters to see all groupings.',
+    );
+    expect(first.text.split('\n')[0]).toBe('No taxonomy entries on this page.');
+    for (const skip of [1, 5, 1000]) {
+      expect(await run({ mode: 'browse', grouping: 'zzz', skip })).toEqual(first);
+    }
+  });
+
+  it.each([
+    [{ mode: 'browse', limit: 99, skip: 883 }, 'browse matched 883 in all.'],
+    [{ mode: 'browse', grouping: 'zzz', limit: 99, skip: 5 }, 'matched the browse filters.'],
+    [
+      { mode: 'resolve', query: 'cardiologist', limit: 99, skip: 12 },
+      'the query matched 12 in all.',
+    ],
+  ] as const)('an empty page still reports a clamped limit: %j', async (input, cause) => {
+    const { structured, text } = await run(input);
+    expect(structured.matches).toEqual([]);
+    expect(structured.notice).toMatch(/^Requested limit 99 was clamped to 50\. No /);
+    expect(structured.notice).toContain(cause);
+    expect(text).toContain(structured.notice);
+  });
+
+  it.each([
+    [{ mode: 'browse', grouping: 'physicians' }, 238],
+    [{ mode: 'resolve', query: 'nurse' }, 112],
+  ] as const)(
+    '%j: pages of 50 concatenate to the whole list and only the last is not truncated',
+    async (input, total) => {
+      const codes: string[] = [];
+      for (let skip = 0; skip < total; skip += 50) {
+        const { structured } = await run({ ...input, limit: 50, skip });
+        codes.push(...(structured.matches ?? []).map((m) => m.code));
+        if (skip + 50 < total) {
+          expect(structured).toMatchObject({ truncated: true, shown: 50, cap: 50 });
+          expect(structured.notice).toContain(`skip=${skip + 50} at the same limit`);
+        } else expect(structured).not.toHaveProperty('truncated');
+      }
+      expect(codes).toHaveLength(total);
+      expect(new Set(codes).size).toBe(total);
+    },
+  );
+});
+
+describe('lookupTaxonomyTool NUCC release (#82)', () => {
+  // https://github.com/cyanheads/npi-providers-mcp-server/issues/82
+  const LINE = '**NUCC release:** 26.1 (published 2026-07)';
+
+  it.each([
+    [{ mode: 'get', code: '363LP0808X' }, 1],
+    [{ mode: 'get', code: '1744G0900X' }, 1],
+    [{ mode: 'resolve', query: 'cardiologist' }, 12],
+    [{ mode: 'resolve', query: 'cardiologist', limit: 1 }, 1],
+    [{ mode: 'resolve', query: 'cardiologist', skip: 12 }, 0],
+    [{ mode: 'browse' }, 20],
+    [{ mode: 'browse', skip: 883 }, 0],
+    [{ mode: 'browse', grouping: 'zzz' }, 0],
+  ] as const)('%j names the bundled release once on each surface', async (input, count) => {
+    const { isError, structured, text } = await run(input);
+    expect(isError).toBe(false);
+    expect(structured.matches).toHaveLength(count);
+    expect(structured).toMatchObject({ nuccRelease: { version: '26.1', published: '2026-07' } });
+    expect(JSON.stringify(structured).split('nuccRelease')).toHaveLength(2);
+    expect(text.split('\n').filter((line) => line === LINE)).toHaveLength(1);
+    expect(text.split('NUCC release')).toHaveLength(2);
+  });
+
+  it('an entry keeps exactly the fields it had, with the release beside matches', async () => {
+    const { structured } = await run({ mode: 'get', code: '363LP0808X' });
+    expect(Object.keys(structured).sort()).toEqual(['matches', 'nuccRelease']);
+    expect(Object.keys(structured.matches?.[0] ?? {}).sort()).toEqual([
+      'classification',
+      'code',
+      'definition',
+      'displayName',
+      'grouping',
+      'section',
+      'specialization',
+      'status',
+    ]);
+  });
+
+  it.each([
+    { mode: 'get', code: '000000000X' },
+    { mode: 'get', code: 'abc' },
+    { mode: 'resolve', query: 'astronaut' },
+    { mode: 'resolve' },
+    { mode: 'browse', query: 'nurse' },
+  ] as const)('an error result carries no release: %j', async (input) => {
+    const { isError, structured, text } = await run(input);
+    expect(isError).toBe(true);
+    expect(Object.keys(structured)).toEqual(['error']);
+    expect(JSON.stringify(structured) + text).not.toMatch(/nuccRelease|NUCC release/);
   });
 });
