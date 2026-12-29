@@ -2030,7 +2030,7 @@ describe('searchProvidersTool wildcard after a period or parenthesis', () => {
     pageStub([]);
     const { structured } = await contract({ last_name: 'St. C*', skip: 200 });
     expect(structured.notice).toContain('last_name "St. C*" can\'t match');
-    expect(structured.notice).not.toContain('page back');
+    expect(structured.notice).not.toContain('No providers at skip 200');
   });
 
   it('joins a spelling sentence and one sentence per wildcard, quoting each value as sent', async () => {
