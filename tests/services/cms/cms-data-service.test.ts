@@ -1635,7 +1635,7 @@ describe('CmsDataService fetchGroupRoster (#68)', () => {
     expect(reassignDataCalls).toBe(1);
     expect(metaCalls).toBe(2);
 
-    // Subsequent warm hit makes 0 data AND 0 metadata calls (served from releaseCache)
+    // Subsequent warm hit makes 0 data AND 0 metadata calls (served from the label cache)
     const r3 = await service.fetchGroupRoster('1558408104', createMockContext());
     expect(r3.cmsReleases).toEqual({
       enrollments: 'Recovered PPE Q4 2026',
@@ -1692,14 +1692,18 @@ describe('CmsDataService additional NPIs (#71)', () => {
   }
 
   /** Answer an `ENRLMT_ID` read of `datasetId` with `answer`, and everything else as `stub` does. */
-  function onIdRead(stub: ReturnType<typeof stubCms>, datasetId: string, answer: () => Response) {
+  function onIdRead(
+    stub: ReturnType<typeof stubCms>,
+    datasetId: string,
+    answer: (init: RequestInit | undefined) => Response | Promise<Response>,
+  ) {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: string | URL, init?: RequestInit) => {
         const url = new URL(String(input));
         return url.pathname.includes(datasetId) &&
           url.searchParams.get('filter[q][condition][path]') === 'ENRLMT_ID'
-          ? answer()
+          ? answer(init)
           : stub.fetchSpy(input, init);
       }),
     );
@@ -1927,13 +1931,7 @@ describe('CmsDataService additional NPIs (#71)', () => {
 
     it('names what the companion lists when the time runs out on reading it by ID', async () => {
       vi.useFakeTimers();
-      const stub = stubListed();
-      vi.stubGlobal(
-        'fetch',
-        vi.fn((input: string | URL, init?: RequestInit) =>
-          String(input).includes('ENRLMT_ID') ? never(init) : stub.fetchSpy(input, init),
-        ),
-      );
+      onIdRead(stubListed(), CMS_DATASET_IDS.revocations, never);
       const pending = serviceOf(5000).fetchMedicareBatch(
         ['1548247018'],
         createMockContext(),
@@ -2110,13 +2108,7 @@ describe('CmsDataService additional NPIs (#71)', () => {
 
     it('waits half the budget at most for the printed NPIs', async () => {
       vi.useFakeTimers();
-      const stub = stubListed();
-      vi.stubGlobal(
-        'fetch',
-        vi.fn((input: string | URL, init?: RequestInit) =>
-          String(input).includes('ENRLMT_ID') ? never(init) : stub.fetchSpy(input, init),
-        ),
-      );
+      onIdRead(stubListed(), CMS_DATASET_IDS.enrollments, never);
       const pending = serviceOf(120_000).fetchGroupRoster('1003001066', createMockContext());
       await vi.advanceTimersByTimeAsync(26_000);
       expect(await pending).toMatchObject({ enrollmentCount: 2, printedNpisUnread: true });
@@ -2173,6 +2165,23 @@ describe('CmsDataService additional NPIs (#71)', () => {
       await expect(leaving).rejects.toBe(reason);
       gate.resolve(new Response(companionCsv('enrollments')));
       expect(await staying).toMatchObject({ kind: 'roster', enrollmentCount: 2 });
+    });
+
+    it('keeps the roster for a waiting caller when the one who started it cancels and the printed NPIs then fail', async () => {
+      const gate = Promise.withResolvers<Response>();
+      onIdRead(stubListed(), CMS_DATASET_IDS.enrollments, () => gate.promise);
+      const service = serviceOf();
+      const controller = new AbortController();
+      const reason = new DOMException('Caller cancelled', 'AbortError');
+      const leaving = service.fetchGroupRoster(
+        '1003001066',
+        createMockContext({ signal: controller.signal }),
+      );
+      const staying = service.fetchGroupRoster('1003001066', createMockContext());
+      controller.abort(reason);
+      await expect(leaving).rejects.toBe(reason);
+      gate.resolve(bad());
+      expect(await staying).toMatchObject({ enrollmentCount: 2, printedNpisUnread: true });
     });
   });
 });
