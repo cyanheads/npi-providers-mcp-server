@@ -46,6 +46,7 @@ export interface RawNppesBasic {
   // Organization
   organization_name?: string;
   organizational_subpart?: string;
+  parent_organization_legal_business_name?: string;
   sex?: string;
   sole_proprietor?: string;
   // Common
@@ -201,7 +202,7 @@ export interface ProviderAddress {
   telephoneNumber?: string;
 }
 
-/** A normalized secondary identifier (Medicaid, etc.). */
+/** A normalized secondary identifier, such as a state Medicaid number. */
 export interface ProviderIdentifier {
   code?: string;
   description?: string;
@@ -259,10 +260,22 @@ export interface AuthorizedOfficial {
 }
 
 /**
+ * When an NPI was registered and last updated, and an organization's reported place under a
+ * parent. The parent is the organization's own text, recorded independently of the subpart
+ * flag: either can appear without the other.
+ */
+export interface ProviderRegistration {
+  enumerationDate?: string;
+  lastUpdated?: string;
+  organizationalSubpart?: string;
+  parentOrganizationLegalBusinessName?: string;
+}
+
+/**
  * A decoded NPPES provider record: the registry's professional-practice data,
  * with an individual's (NPI-1) non-practice address rows withheld from `addresses`.
  */
-export interface ProviderRecord {
+export interface ProviderRecord extends ProviderRegistration {
   /** Organizations: every row. Individuals: `LOCATION` (practice) rows only. */
   addresses: ProviderAddress[];
   authorizedOfficial?: AuthorizedOfficial;
@@ -271,11 +284,9 @@ export interface ProviderRecord {
   createdEpoch?: number;
   credential?: string;
   endpoints: ProviderEndpoint[];
-  enumerationDate?: string;
   firstName?: string;
   identifiers: ProviderIdentifier[];
   lastName?: string;
-  lastUpdated?: string;
   /** Record last-update timestamp, epoch milliseconds (from raw `last_updated_epoch`). */
   lastUpdatedEpoch?: number;
   middleName?: string;
@@ -284,7 +295,6 @@ export interface ProviderRecord {
   namePrefix?: string;
   nameSuffix?: string;
   npi: string;
-  organizationalSubpart?: string;
   organizationName?: string;
   otherNames: ProviderOtherName[];
   practiceLocations: ProviderAddress[];
@@ -295,16 +305,17 @@ export interface ProviderRecord {
   type: ProviderType;
 }
 
-/** The city/state/ZIP of one professional location. */
+/** The city/state/ZIP of one professional location, and on a country search its country code. */
 export interface ProviderLocation {
   city?: string;
+  countryCode?: string;
   postalCode?: string;
   state?: string;
 }
 
 /** Keep street details attached to the location that supplied them until filtering. */
 export interface SearchLocation extends ProviderLocation {
-  practiceAddress?: Pick<ProviderAddress, 'line1' | 'line2' | 'city' | 'state' | 'postalCode'>;
+  practiceAddress?: ProviderLocation & Pick<ProviderAddress, 'line1' | 'line2'>;
 }
 
 /** The other name a search row matched through: its assembled name and NPPES name type. */
@@ -329,9 +340,10 @@ export interface AuthorizedOfficialSummary {
  * current name; `matchedTaxonomy` only when it matched the search's taxonomy filter
  * through a taxonomy other than `primaryTaxonomy` (with resolved taxonomies, the first
  * counting toward them); `authorizedOfficial` only on the rows of an authorized-official
- * name search, when the registry records a first or last name for the official.
+ * name search, when the registry records a first or last name for the official; the
+ * registration fields only when the search includes them.
  */
-export interface ProviderSummary extends SearchLocation {
+export interface ProviderSummary extends SearchLocation, ProviderRegistration {
   authorizedOfficial?: AuthorizedOfficialSummary;
   credential?: string;
   matchedOtherName?: MatchedOtherName;
@@ -355,9 +367,11 @@ export interface ProviderSummary extends SearchLocation {
 /** Parameters accepted by the NPPES search call (already validated/resolved by the tool). */
 export interface NppesSearchParams {
   city?: string;
+  /** A code on the registry's list (`COUNTRY_NAMES`): it answers any other with an empty page. */
+  countryCode?: string;
   enumerationType?: 'NPI-1' | 'NPI-2';
   firstName?: string;
-  include?: readonly ('address' | 'taxonomies')[];
+  include?: readonly ('address' | 'taxonomies' | 'registration')[];
   lastName?: string;
   limit: number;
   /**

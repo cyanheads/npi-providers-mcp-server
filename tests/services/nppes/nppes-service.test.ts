@@ -960,6 +960,12 @@ describe('NppesService.search', () => {
     ['city + state', { city: 'SEATTLE', state: 'WA' }, { city: 'SEATTLE', state: 'WA' }],
     ['postal code alone', { postalCode: '98195' }, { postal_code: '98195' }],
     ['state + last name', { state: 'WA', lastName: 'SMITH' }, { state: 'WA', last_name: 'SMITH' }],
+    ['country alone', { countryCode: 'CA' }, { country_code: 'CA' }],
+    [
+      'country + city + state + postal code',
+      { countryCode: 'MX', city: 'TIJUANA', state: 'BC', postalCode: '22*' },
+      { country_code: 'MX', city: 'TIJUANA', state: 'BC', postal_code: '22*' },
+    ],
   ])(
     'restricts a location search (%s) to practice addresses upstream (#19)',
     async (_label, params, expected) => {
@@ -1031,6 +1037,106 @@ describe('NppesService.search', () => {
     expect(spy).toHaveBeenCalledTimes(1);
     expect(String(spy.mock.calls[0]?.[0])).not.toContain('include');
   });
+
+  it('names each practice country on a country search alone, never the mailing one (#80)', async () => {
+    const body = {
+      results: [
+        {
+          number: '1841764016',
+          enumeration_type: 'NPI-2',
+          basic: { organization_name: 'BLUE MESA HEALTH', status: 'A' },
+          addresses: [
+            { address_purpose: 'MAILING', city: 'LONDON', country_code: 'GB' },
+            { address_purpose: 'LOCATION', city: 'SAN FRANCISCO', country_code: 'US' },
+          ],
+          practiceLocations: [
+            { address_purpose: 'LOCATION', city: 'VANCOUVER', country_code: ' CA ' },
+            { address_purpose: 'LOCATION', city: 'TORONTO', country_code: '' },
+            { address_purpose: 'MAILING', city: 'LONDON', country_code: 'GB' },
+          ],
+        },
+      ],
+    };
+    stubJson(body);
+    const [abroad] = await svc.search({ countryCode: 'CA', limit: 10, skip: 0 }, ctx);
+    expect(abroad).toMatchObject({
+      city: 'SAN FRANCISCO',
+      countryCode: 'US',
+      practiceLocations: [{ city: 'VANCOUVER', countryCode: 'CA' }, { city: 'TORONTO' }],
+    });
+    expect(abroad?.practiceLocations[1]).not.toHaveProperty('countryCode');
+    stubJson(body);
+    const [plain] = await svc.search({ city: 'VANCOUVER', limit: 10, skip: 0 }, ctx);
+    expect(JSON.stringify(plain)).not.toMatch(/countryCode|LONDON/);
+  });
+
+  it.each([
+    [
+      'an organization with a parent',
+      'NPI-2',
+      {
+        enumeration_date: '2006-08-05',
+        last_updated: '2024-10-25',
+        organizational_subpart: 'YES',
+        parent_organization_legal_business_name: 'ACADIA HEALTHCARE COMPANY, INC.',
+      },
+      {
+        enumerationDate: '2006-08-05',
+        lastUpdated: '2024-10-25',
+        organizationalSubpart: 'YES',
+        parentOrganizationLegalBusinessName: 'ACADIA HEALTHCARE COMPANY, INC.',
+      },
+    ],
+    [
+      'a parent beside a NO flag, its inner spacing kept',
+      'NPI-2',
+      { organizational_subpart: 'NO', parent_organization_legal_business_name: ' WOODLAKE  LLC ' },
+      { organizationalSubpart: 'NO', parentOrganizationLegalBusinessName: 'WOODLAKE  LLC' },
+    ],
+    [
+      'a YES flag without a parent',
+      'NPI-2',
+      { organizational_subpart: 'YES' },
+      { organizationalSubpart: 'YES' },
+    ],
+    ['a blank parent', 'NPI-2', { parent_organization_legal_business_name: '   ' }, {}],
+    ['a parent that is not text', 'NPI-2', { parent_organization_legal_business_name: 7 }, {}],
+    [
+      'an individual, whatever organization fields it carries',
+      'NPI-1',
+      {
+        enumeration_date: '2006-05-23',
+        organizational_subpart: 'NO',
+        parent_organization_legal_business_name: 'ACADIA HEALTHCARE COMPANY, INC.',
+      },
+      { enumerationDate: '2006-05-23' },
+    ],
+  ])(
+    'reads registration the same way in a record and a row: %s (#79)',
+    async (_label, enumeration_type, basic, expected) => {
+      const body = {
+        results: [{ number: '1043229594', enumeration_type, basic: { ...basic, status: 'A' } }],
+      };
+      const registration = (from: object | null | undefined) =>
+        Object.fromEntries(
+          Object.entries(from ?? {}).filter(([key]) =>
+            /^(enumerationDate|lastUpdated|organizationalSubpart|parentOrganization\w*)$/.test(key),
+          ),
+        );
+      stubJson(body);
+      expect(registration(await svc.getByNumber('1043229594', ctx))).toEqual(expected);
+      const spy = stubJson(body);
+      const [row] = await svc.search(
+        { lastName: 'X', limit: 10, skip: 0, include: ['registration'] },
+        ctx,
+      );
+      expect(registration(row)).toEqual(expected);
+      expect(spy).toHaveBeenCalledTimes(1);
+      stubJson(body);
+      const [compact] = await svc.search({ lastName: 'X', limit: 10, skip: 0 }, ctx);
+      expect(registration(compact)).toEqual({});
+    },
+  );
 
   it('returns compact summary rows', async () => {
     stubJson(FULL_INDIVIDUAL);
@@ -1802,6 +1908,45 @@ describe('NppesService.search matched taxonomy (#44)', () => {
     ['the search has no taxonomy filter', undefined, [{ ...HEM_ONC, primary: true }, CARDIOLOGY]],
   ])('adds no matchedTaxonomy when %s', async (_label, filter, taxonomies) => {
     const row = await searchOne(filter, taxonomies);
+    expect(row).toBeDefined();
+    expect(row).not.toHaveProperty('matchedTaxonomy');
+  });
+
+  // The registry drops every `*` and matches a prefix with or without one (#75).
+  it.each<[string, Taxonomy, Taxonomy, object]>([
+    [
+      'Cardio*',
+      HEM_ONC,
+      CARDIOLOGY,
+      { code: '207RC0000X', description: 'Internal Medicine, Cardiovascular Disease' },
+    ],
+    [
+      'psych/mental health**',
+      FAMILY_NP,
+      PSYCH_NP,
+      { code: '363LP0808X', description: 'Nurse Practitioner, Psych/Mental Health' },
+    ],
+    [
+      'Internal *',
+      FAMILY_NP,
+      CARDIOLOGY,
+      { code: '207RC0000X', description: 'Internal Medicine, Cardiovascular Disease' },
+    ],
+    [
+      'Vascular S*',
+      CARDIOTHORACIC,
+      { code: '2086S0129X', desc: null },
+      { code: '2086S0129X', description: 'Surgery, Vascular Surgery', descriptionSource: 'nucc' },
+    ],
+  ])('matches %j as a prefix without its stars', async (filter, primary, other, expected) => {
+    const marked = await searchOne(filter, [{ ...primary, primary: true }, other]);
+    expect(marked?.matchedTaxonomy).toEqual(expected);
+    const unmarked = await searchOne(filter, [{ ...other, primary: true }, primary]);
+    expect(unmarked).not.toHaveProperty('matchedTaxonomy');
+  });
+
+  it('keeps the space before a star: "Family *" misses a specialization that is only "Family"', async () => {
+    const row = await searchOne('Family *', [{ ...PSYCH_NP, primary: true }, FAMILY_NP]);
     expect(row).toBeDefined();
     expect(row).not.toHaveProperty('matchedTaxonomy');
   });

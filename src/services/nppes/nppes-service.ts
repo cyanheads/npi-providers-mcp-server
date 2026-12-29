@@ -26,7 +26,6 @@ import {
   type TaxonomyService,
   taxonomyNamesOf,
 } from '@/services/taxonomy/taxonomy-service.js';
-import type { TaxonomyEntry } from '@/services/taxonomy/types.js';
 import { findMatchedOtherName, type NameCriteria } from './other-name-match.js';
 import { matchesTaxonomyFilter } from './taxonomy-match.js';
 import type {
@@ -36,6 +35,7 @@ import type {
   NppesSearchParams,
   ProviderOtherName,
   ProviderRecord,
+  ProviderRegistration,
   ProviderStatus,
   ProviderSummary,
   ProviderType,
@@ -50,6 +50,7 @@ import type {
   SearchLocation,
   TaxonomyReference,
 } from './types.js';
+import { unmatchedWildcardIndex, withoutStars } from './wildcard.js';
 
 /** The bundled NUCC code set, read by exact code and by the registry text a code sends. */
 type TaxonomyLookup = Pick<TaxonomyService, 'get' | 'searchedBy'>;
@@ -75,21 +76,25 @@ function reasonForErrorNumber(number: string | undefined): string {
  * recovery does not cover. Names the forms that tool accepts, `ddddd-dddd` included.
  */
 const POSTAL_CODE_RECOVERY =
-  'postal_code takes a 5-digit ZIP, a 9-digit ZIP+4 (or ddddd-dddd), or a 2–9 digit prefix with one trailing "*" (e.g. "981*"). The registry rejects a postal code with a space and matches a lettered one for only some providers, so search a Canadian or UK practice by city without postal_code.';
+  'postal_code takes a 5-digit ZIP, a 9-digit ZIP+4 (or ddddd-dddd), or a 2–9 digit prefix with one trailing "*" (e.g. "981*"). The registry rejects a postal code with a space and matches a lettered one for only some providers, so search a Canadian or UK practice by city without postal_code, with country_code to keep to one country.';
 
 /**
- * The recovery for a registry error 14 on a `taxonomy_description` that bundled codes send
- * (`entries`, from `TaxonomyService.searchedBy`), which npi_search_providers' declared
- * `unmatched_taxonomy_description` recovery would send straight back: resolving the specialty
- * or passing one of these codes produces the same text. A code with a specialization still has
+ * The recovery for a registry error 14 on a `taxonomy_description` that npi_search_providers'
+ * declared `unmatched_taxonomy_description` recovery would send wrong. A `*` after a period or
+ * parenthesis is what matches nothing, not the text (`unmatchedWildcardIndex`), so the text
+ * alone is the next call. A text that bundled codes send (`TaxonomyService.searchedBy`), its
+ * `*`s aside as the registry reads it, would come straight back: resolving the specialty or
+ * passing one of these codes produces the same text. A code with a specialization still has
  * its classification, which the registry matches; a classification code has nothing broader,
- * so the route is a related classification or no specialty filter. Undefined when no bundled
- * code sends the text, which the declared recovery covers.
+ * so the route is a related classification or no specialty filter. Undefined for any other
+ * text, which the declared recovery covers.
  */
-function unmatchedTaxonomyRecovery(
-  text: string,
-  entries: readonly TaxonomyEntry[],
-): string | undefined {
+function unmatchedTaxonomyRecovery(sent: string, taxonomy: TaxonomyLookup): string | undefined {
+  if (unmatchedWildcardIndex(sent) !== undefined) {
+    return 'The registry finds no taxonomy for "*" after text that contains a period or "(". Send taxonomy_description without "*", which matches the same taxonomies as a prefix.';
+  }
+  const text = withoutStars(sent);
+  const entries = taxonomy.searchedBy(text);
   if (entries.length === 0) return;
   const classifications = entries
     .filter((e) => e.specialization)
@@ -271,13 +276,14 @@ function isSecondaryPractice(address: RawNppesAddress): boolean {
 /** Only LOCATION rows can supply a practice street, including on an organization. */
 function searchLocation(
   address: RawNppesAddress | undefined,
-  includeAddress: boolean,
+  { includeAddress, includeCountry }: Pick<SummaryContext, 'includeAddress' | 'includeCountry'>,
 ): SearchLocation {
   if (!address) return {};
   const location = presentFields({
     city: trimmed(address.city),
     state: trimmed(address.state),
     postalCode: trimmed(address.postal_code),
+    countryCode: includeCountry ? trimmed(address.country_code) : undefined,
   });
   if (!includeAddress || !isPracticeLocation(address)) return location;
   const practiceAddress = presentFields({
@@ -345,6 +351,27 @@ function summarizeAuthorizedOfficial(basic: RawNppesBasic): AuthorizedOfficialSu
   if (!official?.firstName && !official?.lastName) return;
   const name = joinName(official.firstName, official.middleName, official.lastName);
   return { name, ...field('title', official.title) };
+}
+
+/**
+ * The registration dates, and for an organization its subpart flag and parent, the one
+ * reading of those fields that records and search rows share. The parent comes from its own
+ * field, never from the flag, and is only trimmed: organizations spell one parent several
+ * ways, and merging the spellings is the caller's call.
+ */
+function normalizeRegistration(basic: RawNppesBasic, type: ProviderType): ProviderRegistration {
+  return presentFields({
+    enumerationDate: trimmed(basic.enumeration_date),
+    lastUpdated: trimmed(basic.last_updated),
+    ...(type === 'organization'
+      ? {
+          organizationalSubpart: trimmed(basic.organizational_subpart),
+          parentOrganizationLegalBusinessName: trimmed(
+            basic.parent_organization_legal_business_name,
+          ),
+        }
+      : {}),
+  });
 }
 
 /** Normalize one `other_names[]` entry; the `"--"` prefix/suffix placeholder reads as absent. */
@@ -486,6 +513,9 @@ function matchedTaxonomy(
 /** What one search asked for, as normalizing its rows reads it. */
 interface SummaryContext {
   includeAddress: boolean;
+  /** Whether each location names its country, as only a country search needs. */
+  includeCountry: boolean;
+  includeRegistration: boolean;
   includeTaxonomies: boolean;
   /** The name criteria other-name matching checks a row against. */
   nameCriteria: NameCriteria;
@@ -564,7 +594,8 @@ export class NppesService {
    * Deterministic — `retryable: false` so `withRetry` fails fast. The framework
    * fills the calling definition's declared recovery hint from `data.reason`, except
    * where a throw-site hint wins: a `postal_code` field error, and an error 14 on a
-   * `taxonomy_description` that bundled codes send (`unmatchedTaxonomyRecovery`).
+   * `taxonomy_description` whose wildcard matches nothing or that bundled codes send
+   * (`unmatchedTaxonomyRecovery`).
    */
   private throwForErrors(errors: RawNppesError[], query: Record<string, string | number>): never {
     const first = errors[0];
@@ -574,7 +605,7 @@ export class NppesService {
       first?.field === 'postal_code'
         ? POSTAL_CODE_RECOVERY
         : reason === 'unmatched_taxonomy_description' && typeof sent === 'string'
-          ? unmatchedTaxonomyRecovery(sent, this.taxonomy.searchedBy(sent))
+          ? unmatchedTaxonomyRecovery(sent, this.taxonomy)
           : undefined;
     throw validationError(describeErrors(errors), {
       reason,
@@ -608,13 +639,17 @@ export class NppesService {
     if (params.taxonomyDescription) query.taxonomy_description = params.taxonomyDescription;
     if (params.city) query.city = params.city;
     if (params.state) query.state = params.state;
+    if (params.countryCode) query.country_code = params.countryCode;
     if (params.postalCode) query.postal_code = params.postalCode;
-    if (params.city || params.state || params.postalCode) query.address_purpose = 'LOCATION';
+    if (params.city || params.state || params.countryCode || params.postalCode)
+      query.address_purpose = 'LOCATION';
 
     const results = await this.call(query, ctx, 'nppes.search');
     const officialSearch = params.namePurpose === 'AO';
     const search: SummaryContext = {
       includeAddress: params.include?.includes('address') === true,
+      includeCountry: params.countryCode !== undefined,
+      includeRegistration: params.include?.includes('registration') === true,
       includeTaxonomies: params.include?.includes('taxonomies') === true,
       /**
        * An official's name never matches an other name: the registry checks it against
@@ -642,10 +677,10 @@ export class NppesService {
   }
 
   /**
-   * Normalize a raw result into a compact summary row. City/state/ZIP come from
-   * the `LOCATION` (practice) address only — selected by purpose, since the
-   * registry's address order varies — and are absent when there is none. Each
-   * `practiceLocations[]` row contributes its city/state/ZIP in upstream order;
+   * Normalize a raw result into a compact summary row. City/state/ZIP, and the country
+   * code on a country search, come from the `LOCATION` (practice) address only — selected
+   * by purpose, since the registry's address order varies — and are absent when there is
+   * none. Each `practiceLocations[]` row contributes the same fields in upstream order;
    * no `MAILING` row ever reaches the summary. `counts` is the search's taxonomy filter
    * ({@link taxonomyFilterCounts}): `matchesResolvedTaxonomies` says, on a search with
    * resolved taxonomies only, whether any of the row's taxonomies counts toward them.
@@ -688,10 +723,11 @@ export class NppesService {
           ? normalizeTaxonomies(raw.taxonomies, this.taxonomy)
           : undefined,
       ),
-      ...searchLocation(raw.addresses?.find(isPracticeLocation), search.includeAddress),
+      ...(search.includeRegistration ? normalizeRegistration(raw.basic, type) : {}),
+      ...searchLocation(raw.addresses?.find(isPracticeLocation), search),
       practiceLocations: (raw.practiceLocations ?? [])
         .filter(isSecondaryPractice)
-        .map((a) => searchLocation(a, search.includeAddress)),
+        .map((a) => searchLocation(a, search)),
     };
   }
 
@@ -720,6 +756,7 @@ export class NppesService {
       type,
       status: STATUS_BY_CODE[basic.status],
       name: assembleName(raw, type),
+      ...normalizeRegistration(basic, type),
       taxonomies: normalizeTaxonomies(raw.taxonomies ?? [], this.taxonomy),
       addresses: addresses.map((a) => this.normalizeAddress(a)),
       practiceLocations: (type === 'organization'
@@ -776,9 +813,6 @@ export class NppesService {
     const credential = trimmed(basic.credential);
     const sex = trimmed(basic.sex);
     const soleProprietor = trimmed(basic.sole_proprietor);
-    const organizationalSubpart = trimmed(basic.organizational_subpart);
-    const enumerationDate = trimmed(basic.enumeration_date);
-    const lastUpdated = trimmed(basic.last_updated);
     const certificationDate = trimmed(basic.certification_date);
     const createdEpoch = epochNumber(raw.created_epoch);
     const lastUpdatedEpoch = epochNumber(raw.last_updated_epoch);
@@ -792,10 +826,7 @@ export class NppesService {
     if (credential) record.credential = credential;
     if (sex) record.sex = sex;
     if (soleProprietor) record.soleProprietor = soleProprietor;
-    if (organizationalSubpart) record.organizationalSubpart = organizationalSubpart;
     if (authorizedOfficial) record.authorizedOfficial = authorizedOfficial;
-    if (enumerationDate) record.enumerationDate = enumerationDate;
-    if (lastUpdated) record.lastUpdated = lastUpdated;
     if (certificationDate) record.certificationDate = certificationDate;
     if (createdEpoch !== undefined) record.createdEpoch = createdEpoch;
     if (lastUpdatedEpoch !== undefined) record.lastUpdatedEpoch = lastUpdatedEpoch;

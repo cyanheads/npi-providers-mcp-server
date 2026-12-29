@@ -28,9 +28,10 @@ type NameField = keyof NameCriteria;
 
 /**
  * Fold a name for comparison: drop diacritics and every character that is not a
- * letter or digit, then uppercase. The registry matches "OBrien" to O'BRIEN and
- * "DeLaCruz" to DE LA CRUZ, so apostrophes and spaces never decide a match; folding
- * hyphens too only ever makes the current name match more often.
+ * letter or digit, then uppercase. This is looser than the registry, which matches
+ * punctuation and spaces as sent ("OBrien" doesn't find O'BRIEN, nor "Smith Jones"
+ * SMITH-JONES). It only ever makes the current name match more often, so it can leave
+ * an other-name match unflagged, never flag a row its current name matched.
  */
 function fold(value: string): string {
   return value

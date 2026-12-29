@@ -7,7 +7,9 @@
  * case-insensitive prefix of the taxonomy's classification or of its specialization,
  * in the registry's own wording: `Cardio` reaches Cardiovascular Disease, while
  * `Disease` (a later word), `Cardiothoracic` (inside a parenthesis), and the combined
- * `Classification, Specialization` text match nothing. A served `desc` joins the two
+ * `Classification, Specialization` text match nothing. A `*` in the filter changes nothing,
+ * since the registry drops it and matches a prefix either way, while a space before it counts:
+ * `Family *` misses a specialization that is only `Family`. A served `desc` joins the two
  * parts with `, `, but either part can itself hold `, ` (`Spec/Tech, Cardiovascular`,
  * `Psych/Mental Health, Adult`) and either can be worded differently from NUCC, so the
  * split is anchored on the bundled entry, never on the first comma.
@@ -20,6 +22,7 @@
 
 import { taxonomyNamesOf } from '@/services/taxonomy/taxonomy-service.js';
 import type { TaxonomyEntry } from '@/services/taxonomy/types.js';
+import { withoutStars } from './wildcard.js';
 
 /**
  * The classification and specialization a taxonomy is matched on. A served `desc` splits
@@ -40,8 +43,8 @@ function matchParts(served: string | undefined, entry: TaxonomyEntry | undefined
 }
 
 /**
- * Whether the registry matches `filter` through a taxonomy: `filter` is a
- * case-insensitive prefix of its classification or specialization. `served` is the
+ * Whether the registry matches `filter` through a taxonomy: `filter`, without its `*`s, is
+ * a case-insensitive prefix of its classification or specialization. `served` is the
  * registry's trimmed `desc` (its wording wins), `entry` the bundled NUCC entry for the
  * code; a taxonomy with neither never matches, so a row is never marked on a guess.
  */
@@ -50,6 +53,6 @@ export function matchesTaxonomyFilter(
   served: string | undefined,
   entry: TaxonomyEntry | undefined,
 ): boolean {
-  const wanted = filter.toLowerCase();
+  const wanted = withoutStars(filter).toLowerCase();
   return matchParts(served, entry).some((part) => part.toLowerCase().startsWith(wanted));
 }
