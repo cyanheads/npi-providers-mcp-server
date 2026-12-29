@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-28
+
+Medicare lookups find enrollments and revocations listed under an additional NPI, provider searches filter by country, registry misses check CMS's weekly NPI files, and long practice lists are paged.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-28 · ⚠️ Breaking
 
 Optional CMS Medicare participation and clinician group links in npi_get_provider, standalone group_npi rosters in npi_search_providers (making row status optional), and deactivation-report and search hint fixes.
