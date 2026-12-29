@@ -1,6 +1,6 @@
 # npi-providers-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 21:05:45
+Generated on: 2026-12-29 00:35:21
 
 ```text
 npi-providers-mcp-server/
@@ -159,21 +159,40 @@ npi-providers-mcp-server/
 │   │   │       ├── get-provider.tool.ts
 │   │   │       ├── lookup-taxonomy.tool.ts
 │   │   │       └── search-providers.tool.ts
+│   │   ├── group-roster.ts
 │   │   ├── heading-text.ts
+│   │   ├── medicare-facts.ts
 │   │   ├── npi-check-digit.ts
+│   │   ├── provider-record.ts
 │   │   ├── provider-taxonomy.ts
+│   │   ├── registry-misses.ts
+│   │   ├── search-location.ts
+│   │   ├── search-text.ts
 │   │   └── search-window.ts
 │   ├── services/
 │   │   ├── cms/
+│   │   │   ├── additional-npis.ts
+│   │   │   ├── cell-text.ts
 │   │   │   ├── cms-data-service.ts
+│   │   │   ├── cms-json.ts
+│   │   │   ├── dataset-resources.ts
+│   │   │   ├── medicare-status.ts
+│   │   │   ├── reassignments.ts
 │   │   │   └── types.ts
 │   │   ├── nppes/
+│   │   │   ├── cms-file.ts
+│   │   │   ├── country-codes.ts
+│   │   │   ├── deactivation-evidence.ts
 │   │   │   ├── deactivation-report.ts
 │   │   │   ├── deactivation-workbook.ts
 │   │   │   ├── nppes-service.ts
 │   │   │   ├── other-name-match.ts
+│   │   │   ├── shared-load.ts
 │   │   │   ├── taxonomy-match.ts
-│   │   │   └── types.ts
+│   │   │   ├── types.ts
+│   │   │   ├── weekly-file.ts
+│   │   │   ├── wildcard.ts
+│   │   │   └── zip-member.ts
 │   │   └── taxonomy/
 │   │       ├── data/
 │   │       │   └── nucc_taxonomy_261.csv
@@ -181,32 +200,45 @@ npi-providers-mcp-server/
 │   │       ├── taxonomy-service.ts
 │   │       └── types.ts
 │   ├── utils/
+│   │   ├── iso-date.ts
 │   │   └── limit-clamp.ts
 │   └── index.ts
 ├── tests/
 │   ├── fixtures/
-│   │   └── cms/
-│   │       ├── arthritis-reassignment.json
-│   │       ├── dataset-resources.json
-│   │       ├── kaiser-reassignment-subset.json
-│   │       ├── opt-out-multi-row.json
-│   │       ├── ppe-orgs-sample.json
-│   │       ├── ppe-type-33-sample.json
-│   │       ├── ppe-unfiltered-bad-col.json
-│   │       ├── providence-ppe-enrollments.json
-│   │       ├── providence-reassignment-subset.json
-│   │       ├── reassign-recent-unjoined.json
-│   │       ├── reassignment-unfiltered-bad-col.json
-│   │       ├── revoked-sample.json
-│   │       ├── spokane-groups-ppe.json
-│   │       ├── spokane-opt-out.json
-│   │       ├── spokane-order-refer.json
-│   │       ├── spokane-ppe.json
-│   │       └── spokane-reassignment.json
+│   │   ├── cms/
+│   │   │   ├── additional-npis-enrollments.csv
+│   │   │   ├── additional-npis-revocations.csv
+│   │   │   ├── additional-npis-rows.json
+│   │   │   ├── arthritis-reassignment.json
+│   │   │   ├── dataset-resources.json
+│   │   │   ├── kaiser-reassignment-subset.json
+│   │   │   ├── meza-reassignment.json
+│   │   │   ├── opt-out-multi-row.json
+│   │   │   ├── ppe-orgs-sample.json
+│   │   │   ├── ppe-type-33-sample.json
+│   │   │   ├── ppe-unfiltered-bad-col.json
+│   │   │   ├── providence-ppe-enrollments.json
+│   │   │   ├── providence-reassignment-subset.json
+│   │   │   ├── reassign-recent-unjoined.json
+│   │   │   ├── reassignment-unfiltered-bad-col.json
+│   │   │   ├── revoked-sample.json
+│   │   │   ├── several-enrollments-ppe.json
+│   │   │   ├── several-enrollments-reassignment.json
+│   │   │   ├── spokane-groups-ppe.json
+│   │   │   ├── spokane-opt-out.json
+│   │   │   ├── spokane-order-refer.json
+│   │   │   ├── spokane-ppe.json
+│   │   │   └── spokane-reassignment.json
+│   │   └── nppes/
+│   │       ├── NPI_Files.html.txt
+│   │       ├── npidata_pfile_20261214-20261220.csv
+│   │       └── npidata_pfile_20261221-20261227.csv
 │   ├── fuzz/
 │   │   ├── format-readback.fuzz.test.ts
 │   │   └── nppes-response.fuzz.test.ts
 │   ├── helpers/
+│   │   ├── cms-additional-npis.ts
+│   │   ├── cms-files.ts
 │   │   └── markdown-readback.ts
 │   ├── integration/
 │   │   ├── correctness-boundaries.integration.test.ts
@@ -216,26 +248,40 @@ npi-providers-mcp-server/
 │   │   ├── resources/
 │   │   │   ├── provider.resource.test.ts
 │   │   │   └── taxonomy.resource.test.ts
-│   │   └── tools/
-│   │       ├── get-provider.tool.test.ts
-│   │       ├── lookup-taxonomy.tool.test.ts
-│   │       └── search-providers.tool.test.ts
+│   │   ├── tools/
+│   │   │   ├── get-provider.tool.test.ts
+│   │   │   ├── lookup-taxonomy.tool.test.ts
+│   │   │   └── search-providers.tool.test.ts
+│   │   ├── provider-taxonomy.test.ts
+│   │   ├── registry-misses.test.ts
+│   │   └── search-text.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
 │   │   └── nucc-taxonomy-csv.test.ts
 │   ├── services/
 │   │   ├── cms/
-│   │   │   └── cms-data-service.test.ts
+│   │   │   ├── additional-npis.test.ts
+│   │   │   ├── cms-data-service.test.ts
+│   │   │   ├── dataset-resources.test.ts
+│   │   │   └── reassignments.test.ts
 │   │   ├── nppes/
+│   │   │   ├── cms-file.test.ts
+│   │   │   ├── country-codes.test.ts
+│   │   │   ├── deactivation-evidence.test.ts
 │   │   │   ├── deactivation-report.test.ts
-│   │   │   └── nppes-service.test.ts
+│   │   │   ├── nppes-service.test.ts
+│   │   │   ├── shared-load.test.ts
+│   │   │   ├── weekly-file.test.ts
+│   │   │   ├── wildcard.test.ts
+│   │   │   └── zip-member.test.ts
 │   │   └── taxonomy/
 │   │       └── taxonomy-service.test.ts
 │   ├── smoke/
 │   │   └── public-surface.smoke.test.ts
 │   ├── tools/
 │   └── utils/
+│       ├── iso-date.test.ts
 │       └── limit-clamp.test.ts
 ├── .dockerignore
 ├── .env.example

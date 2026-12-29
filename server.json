@@ -44,7 +44,7 @@
         },
         {
           "name": "NPPES_TIMEOUT_MS",
-          "description": "Per-request HTTP timeout for NPPES calls, in milliseconds.",
+          "description": "Per-request HTTP timeout for NPPES and CMS Data API calls, in milliseconds.",
           "format": "string",
           "isRequired": false,
           "default": "15000"
@@ -118,7 +118,7 @@
         },
         {
           "name": "NPPES_TIMEOUT_MS",
-          "description": "Per-request HTTP timeout for NPPES calls, in milliseconds.",
+          "description": "Per-request HTTP timeout for NPPES and CMS Data API calls, in milliseconds.",
           "format": "string",
           "isRequired": false,
           "default": "15000"
